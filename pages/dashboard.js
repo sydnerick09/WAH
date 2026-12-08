@@ -594,6 +594,8 @@ function ReferralModal({ user, onClose }) {
 function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onMpesaWithdraw, onSafaricomWithdraw, onOtherWithdraw, onReferral, onTraining, onWithdrawalReviews, onLogout }) {
   const items = [
     { icon: 'home',       label: 'Dashboard',                    action: () => { onClose(); } },
+    { icon: 'star',       label: 'Investment',                    action: () => { onClose(); window.location.href = '/investment'; } },
+    { icon: 'wallet',     label: 'Withdraw Investment',           action: () => { onClose(); window.location.href = '/investment#withdrawals'; } },
     { icon: 'user',       label: 'My Profile',                   action: () => { onClose(); onProfile(); } },
     { icon: 'trophy',     label: 'Leaderboard',                  action: () => { onClose(); onLeaderboard(); } },
     { icon: 'star',       label: 'Upgrade to Premium',           action: () => { onClose(); onUpgrade(); } },
