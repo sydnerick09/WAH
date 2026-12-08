@@ -6,6 +6,11 @@ const EMPTY_DATA = { users: [], investments: [], withdrawals: [] };
 export default function AdminInvestments() {
   const [secret, setSecret] = useState('');
   const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [minAmount, setMinAmount] = useState('');
+  const [maxAmount, setMaxAmount] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [data, setData] = useState(EMPTY_DATA);
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({
@@ -77,6 +82,20 @@ export default function AdminInvestments() {
   }
 
   const money = value => '$' + Number(value || 0).toFixed(2);
+  const matchedUserIds = new Set(data.users
+    .filter(user => !q || `${user.full_name || ''} ${user.email || ''} ${user.id}`.toLowerCase().includes(q.toLowerCase()))
+    .map(user => user.id));
+  const visibleInvestments = data.investments.filter(item => {
+    const clientMatches = !q || matchedUserIds.has(item.user_id) || String(item.user_id).toLowerCase().includes(q.toLowerCase());
+    const amount = Number(item.principal || 0);
+    const amountMatches = (minAmount === '' || amount >= Number(minAmount)) &&
+      (maxAmount === '' || amount <= Number(maxAmount));
+    const date = item.investment_date ? new Date(item.investment_date).getTime() : new Date(item.created_at).getTime();
+    const fromMatches = !dateFrom || date >= new Date(`${dateFrom}T00:00:00`).getTime();
+    const toMatches = !dateTo || date <= new Date(`${dateTo}T23:59:59`).getTime();
+    const statusMatches = statusFilter === 'all' || item.status === statusFilter || item.payment_status === statusFilter;
+    return clientMatches && amountMatches && fromMatches && toMatches && statusMatches;
+  });
 
   function addInvestment() {
     const amount = Number(form.amount);
@@ -210,12 +229,30 @@ export default function AdminInvestments() {
             </small>
           </section>
 
-          <h2>All investments</h2>
+          <h2>All investments ({visibleInvestments.length})</h2>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '12px 0' }}>
+            <label>Minimum USD <input type="number" value={minAmount} onChange={event => setMinAmount(event.target.value)} style={{ width: 100 }} /></label>
+            <label>Maximum USD <input type="number" value={maxAmount} onChange={event => setMaxAmount(event.target.value)} style={{ width: 100 }} /></label>
+            <label>From <input type="date" value={dateFrom} onChange={event => setDateFrom(event.target.value)} /></label>
+            <label>To <input type="date" value={dateTo} onChange={event => setDateTo(event.target.value)} /></label>
+            <label>Filter by status{' '}
+            <select value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
+              <option value="all">All statuses</option>
+              <option value="pending_payment">Pending payment</option>
+              <option value="active">Active</option>
+              <option value="matured">Matured</option>
+              <option value="withdrawal_pending">Withdrawal pending</option>
+              <option value="withdrawn">Withdrawn</option>
+              <option value="failed">Payment failed</option>
+              <option value="paid">Payment paid</option>
+            </select>
+            </label>
+          </div>
           <div style={{ overflowX: 'auto' }}>
             <table width="100%" cellPadding="8">
               <thead>
                 <tr>
-                  <th>Client ID</th>
+                  <th>Client</th>
                   <th>Investment ID</th>
                   <th>Plan</th>
                   <th>Principal</th>
@@ -224,14 +261,18 @@ export default function AdminInvestments() {
                   <th>Investment date</th>
                   <th>Maturity</th>
                   <th>Payment</th>
+                  <th>Daraja receipt / checkout</th>
                   <th>Status</th>
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody>
-                {data.investments.map(item => (
+                {visibleInvestments.map(item => (
                   <tr key={item.id} style={{ borderTop: '1px solid #ddd' }}>
-                    <td>{String(item.user_id || '').slice(0, 8)}</td>
+                    <td>
+                      {data.users.find(user => user.id === item.user_id)?.full_name || String(item.user_id || '').slice(0, 8)}
+                      <small style={{ display: 'block' }}>{data.users.find(user => user.id === item.user_id)?.email || ''}</small>
+                    </td>
                     <td>{String(item.id).slice(0, 8)}</td>
                     <td>{item.investment_plans?.name || '—'}</td>
                     <td>{money(item.principal)}</td>
@@ -240,8 +281,32 @@ export default function AdminInvestments() {
                     <td>{item.investment_date ? new Date(item.investment_date).toLocaleDateString() : '—'}</td>
                     <td>{item.maturity_date ? new Date(item.maturity_date).toLocaleDateString() : '—'}</td>
                     <td>{item.payment_status}</td>
+                    <td>
+                      {item.investment_payments?.map(payment => (
+                        <div key={payment.id}>
+                          <div>Receipt: {payment.mpesa_receipt || 'Pending'}</div>
+                          <small style={{ display: 'block' }}>Checkout: {payment.checkout_request_id || payment.gateway_reference || '—'}</small>
+                          <small style={{ display: 'block' }}>Merchant: {payment.merchant_request_id || '—'}</small>
+                          <small style={{ display: 'block' }}>{payment.gateway} · {payment.status} · {payment.currency || 'KES'} {payment.amount} · {payment.phone || '—'}</small>
+                          <small style={{ display: 'block' }}>{payment.customer_name || ''} {payment.customer_email || ''}</small>
+                        </div>
+                      ))}
+                    </td>
                     <td>{item.status}</td>
                     <td>
+                      {!['withdrawn', 'withdrawal_pending'].includes(item.status) && (
+                        <button type="button" disabled={busy} onClick={() => {
+                          const amount = prompt('New principal amount in USD', String(item.principal));
+                          if (amount === null) return;
+                          const rate = prompt('Annual interest rate (%)', String(item.annual_rate));
+                          if (rate === null) return;
+                          const maturityDate = item.maturity_date
+                            ? prompt('Maturity date (ISO date/time)', new Date(item.maturity_date).toISOString())
+                            : '';
+                          if (maturityDate === null) return;
+                          act({ action: 'edit', investmentId: item.id, amount: Number(amount), rate: Number(rate), maturityDate: maturityDate || null });
+                        }}>Edit</button>
+                      )}
                       {item.payment_status !== 'paid' ? (
                         <button
                           type="button"
@@ -273,7 +338,13 @@ export default function AdminInvestments() {
               key={withdrawal.id}
               style={{ padding: 12, borderBottom: '1px solid #ddd' }}
             >
-              {withdrawal.id} · {money(withdrawal.payout_amount)} · {withdrawal.status} · {withdrawal.user_id}
+              <div>
+                <b>{withdrawal.id}</b> · {money(withdrawal.payout_amount)} · {withdrawal.status}
+                <br />
+                Client: {withdrawal.user_id} · Requested: {withdrawal.requested_at ? new Date(withdrawal.requested_at).toLocaleString() : '—'}
+                {withdrawal.investments && <div>Investment: {withdrawal.investments.id} · Principal {money(withdrawal.investments.principal)} · Interest {money(withdrawal.investments.expected_interest)} · Maturity {withdrawal.investments.maturity_date ? new Date(withdrawal.investments.maturity_date).toLocaleDateString() : '—'}</div>}
+                {withdrawal.payout_reference && <div>Payout reference: {withdrawal.payout_reference}</div>}
+              </div>
               <select
                 value={withdrawal.status}
                 disabled={busy || ['successful', 'rejected'].includes(withdrawal.status)}

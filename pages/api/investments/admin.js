@@ -81,13 +81,13 @@ export default async function handler(req, res) {
       // Avoid Supabase .or() filter syntax injection through user-entered search text.
       const queryText = rawQuery.replace(/[(),%_*\\]/g, ' ').replace(/\s+/g, ' ').trim();
       let usersQuery = supabase.from('users')
-        .select('id,full_name,email')
+        .select('id,full_name,email,phone')
         .order('created_at', { ascending: false })
         .limit(100);
 
       if (queryText) {
         const pattern = `%${queryText}%`;
-        usersQuery = usersQuery.or(`full_name.ilike.${pattern},email.ilike.${pattern}`);
+        usersQuery = usersQuery.or(`full_name.ilike.${pattern},email.ilike.${pattern},phone.ilike.${pattern}`);
       }
 
       const [
@@ -97,11 +97,11 @@ export default async function handler(req, res) {
       ] = await Promise.all([
         usersQuery,
         supabase.from('investments')
-          .select('*,investment_plans(name)')
+          .select('*,investment_plans(name),investment_payments(*)')
           .order('created_at', { ascending: false })
           .limit(1000),
         supabase.from('investment_withdrawals')
-          .select('*')
+          .select('*,investments(*,investment_plans(name))')
           .order('requested_at', { ascending: false })
           .limit(1000)
       ]);
@@ -131,7 +131,7 @@ export default async function handler(req, res) {
       }
 
       const { data: user, error: userError } = await supabase
-        .from('users').select('id,full_name,email').eq('id', userId).maybeSingle();
+        .from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle();
       if (userError) return res.status(500).json({ error: userError.message });
       if (!user) return res.status(404).json({ error: 'Client not found.' });
 
@@ -185,6 +185,26 @@ export default async function handler(req, res) {
 
       if (insertError) return res.status(500).json({ error: insertError.message });
 
+      if (paid) {
+        const { error: ledgerError } = await supabase.from('investment_payments').insert({
+          investment_id: investment.id,
+          user_id: userId,
+          gateway: String(body.paymentMethod || 'manual').slice(0, 80),
+          gateway_reference: paymentReference,
+          amount,
+          currency: 'USD',
+          status: 'successful',
+          gateway_response: { verifiedByAdmin: true, note: 'Manually verified by administrator' }
+        });
+        if (ledgerError) {
+          await supabase.from('investments').update({
+            payment_status: 'pending', status: 'pending_payment',
+            investment_date: null, maturity_date: null, payment_reference: null
+          }).eq('id', investment.id);
+          return res.status(500).json({ error: 'Investment created but payment ledger could not be saved. It has been returned to pending.' });
+        }
+      }
+
       await supabase.from('investment_audit_logs').insert({
         investment_id: investment.id,
         user_id: userId,
@@ -209,6 +229,13 @@ export default async function handler(req, res) {
         .from('investments').select('*').eq('id', investmentId).maybeSingle();
       if (lookupError) return res.status(500).json({ error: lookupError.message });
       if (!investment) return res.status(404).json({ error: 'Investment not found.' });
+      const { data: pendingDaraja, error: pendingPaymentError } = await supabase
+        .from('investment_payments').select('id')
+        .eq('investment_id', investmentId).eq('gateway', 'daraja_stk').eq('status', 'pending').limit(1);
+      if (pendingPaymentError) return res.status(500).json({ error: pendingPaymentError.message });
+      if (pendingDaraja?.length) {
+        return res.status(409).json({ error: 'A Daraja payment is still pending. Wait for the Safaricom callback; do not manually activate this investment.' });
+      }
       if (investment.payment_status === 'paid') {
         return res.status(200).json({
           success: true,
@@ -240,6 +267,24 @@ export default async function handler(req, res) {
       if (updateError) return res.status(500).json({ error: updateError.message });
       if (!updated) return res.status(409).json({ error: 'Payment status changed; reload and check the investment.' });
 
+      const { error: ledgerError } = await supabase.from('investment_payments').insert({
+        investment_id: investmentId,
+        user_id: investment.user_id,
+        gateway: 'manual_admin_verified',
+        gateway_reference: reference.slice(0, 120),
+        amount: investment.principal,
+        currency: 'USD',
+        status: 'successful',
+        gateway_response: { verifiedByAdmin: true, note: 'Manual confirmation after independent payment verification' }
+      });
+      if (ledgerError) {
+        await supabase.from('investments').update({
+          payment_status: 'pending', status: 'pending_payment',
+          payment_reference: null, investment_date: null, maturity_date: null
+        }).eq('id', investmentId).eq('payment_status', 'paid').eq('payment_reference', reference);
+        return res.status(500).json({ error: 'Could not save the payment audit record. Investment activation was rolled back.' });
+      }
+
       const { data: user, error: userError } = await supabase
         .from('users').select('full_name,email').eq('id', investment.user_id).maybeSingle();
       if (userError) console.error('[investment-user-lookup]', userError.message);
@@ -254,6 +299,56 @@ export default async function handler(req, res) {
 
       await sendConfirmation(user, updated);
       return res.status(200).json({ success: true, investment: updated });
+    }
+
+    if (action === 'edit') {
+      const investmentId = String(body.investmentId || '');
+      if (!investmentId) return res.status(400).json({ error: 'Investment ID is required.' });
+      const { data: current, error: currentError } = await supabase.from('investments')
+        .select('*').eq('id', investmentId).maybeSingle();
+      if (currentError) return res.status(500).json({ error: currentError.message });
+      if (!current) return res.status(404).json({ error: 'Investment not found.' });
+      if (['withdrawn', 'withdrawal_pending'].includes(current.status)) {
+        return res.status(409).json({ error: 'A withdrawal-locked investment cannot be edited.' });
+      }
+      const { data: pendingDarajaEdit, error: pendingDarajaEditError } = await supabase
+        .from('investment_payments').select('id')
+        .eq('investment_id', investmentId).eq('gateway', 'daraja_stk').eq('status', 'pending').limit(1);
+      if (pendingDarajaEditError) return res.status(500).json({ error: pendingDarajaEditError.message });
+      if (pendingDarajaEdit?.length) return res.status(409).json({ error: 'This investment has a pending Safaricom payment and cannot be edited until that payment resolves.' });
+      const principal = body.amount === undefined ? Number(current.principal) : Math.round(Number(body.amount) * 100) / 100;
+      const annualRate = body.rate === undefined ? Number(current.annual_rate) : Number(body.rate);
+      const duration = Number(current.duration_months || 3);
+      if (!Number.isFinite(principal) || principal < 20 || principal > 300 ||
+          !Number.isFinite(annualRate) || annualRate < 0 || annualRate > 1000) {
+        return res.status(400).json({ error: 'Amount must be $20–$300 and annual rate must be valid.' });
+      }
+      const interest = Math.round(principal * annualRate / 100 * duration / 12 * 100) / 100;
+      const maturityAmount = Math.round((principal + interest) * 100) / 100;
+      const maturityDate = body.maturityDate ? new Date(body.maturityDate) :
+        (current.maturity_date ? new Date(current.maturity_date) : null);
+      if (maturityDate && Number.isNaN(maturityDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid maturity date.' });
+      }
+      const now = new Date().toISOString();
+      const patch = {
+        principal, annual_rate: annualRate, expected_interest: interest,
+        maturity_amount: maturityAmount,
+        maturity_date: maturityDate ? maturityDate.toISOString() : null,
+        payment_amount_kes: current.payment_status === 'pending' && current.exchange_rate_usd_kes
+          ? Math.ceil(principal * Number(current.exchange_rate_usd_kes))
+          : current.payment_amount_kes,
+        updated_at: now
+      };
+      const { data: updated, error: updateError } = await supabase.from('investments')
+        .update(patch).eq('id', investmentId).select('*').single();
+      if (updateError) return res.status(500).json({ error: updateError.message });
+      await supabase.from('investment_audit_logs').insert({
+        investment_id: investmentId, user_id: current.user_id,
+        action: 'admin_edited', actor_id: 'admin',
+        details: { before: { principal: current.principal, annual_rate: current.annual_rate, maturity_date: current.maturity_date }, after: patch }
+      });
+      return res.status(200).json({ success: true, investment: updated, message: 'Investment updated.' });
     }
 
     if (action === 'withdrawal_status') {
@@ -278,39 +373,22 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'A payout confirmation reference is required.' });
       }
 
-      const now = new Date().toISOString();
-      const { data: updated, error: updateError } = await supabase
-        .from('investment_withdrawals')
-        .update({
-          status,
-          payout_reference: payoutReference ? payoutReference.slice(0, 120) : null,
-          completed_at: status === 'successful' ? now : null
-        })
-        .eq('id', withdrawalId)
-        .select('*')
-        .single();
-
-      if (updateError) return res.status(500).json({ error: updateError.message });
-
-      if (status === 'successful') {
-        const { error } = await supabase.from('investments')
-          .update({ status: 'withdrawn', updated_at: now })
-          .eq('id', withdrawal.investment_id);
-        if (error) console.error('[investment-mark-withdrawn]', error.message);
-      } else if (['failed', 'rejected'].includes(status)) {
-        const { error } = await supabase.from('investments')
-          .update({ status: 'matured', updated_at: now })
-          .eq('id', withdrawal.investment_id);
-        if (error) console.error('[investment-restore-matured]', error.message);
+      const { data: transition, error: transitionError } = await supabase.rpc(
+        'set_investment_withdrawal_status',
+        {
+          p_withdrawal_id: withdrawalId,
+          p_status: status,
+          p_payout_reference: payoutReference || null
+        }
+      );
+      if (transitionError) return res.status(500).json({ error: transitionError.message });
+      if (!transition?.success) {
+        const reason = transition?.reason || 'withdrawal_transition_failed';
+        return res.status(reason === 'withdrawal_not_found' ? 404 : 409).json({ error: reason.replace(/_/g, ' ') });
       }
-
-      await supabase.from('investment_audit_logs').insert({
-        investment_id: withdrawal.investment_id,
-        user_id: withdrawal.user_id,
-        action: `withdrawal_${status}`,
-        actor_id: 'admin',
-        details: { payout_reference: payoutReference || null }
-      });
+      const { data: updated, error: updatedError } = await supabase
+        .from('investment_withdrawals').select('*').eq('id', withdrawalId).single();
+      if (updatedError) return res.status(500).json({ error: updatedError.message });
 
       const { data: user } = await supabase.from('users')
         .select('full_name,email').eq('id', withdrawal.user_id).maybeSingle();

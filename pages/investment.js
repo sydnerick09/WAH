@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { getToken } from '../lib/auth';
 
-const EMPTY_DATA = { plans: [], investments: [], withdrawals: [] };
+const EMPTY_DATA = { plans: [], investments: [], withdrawals: [], exchangeRate: 0, exchangeRateSource: 'unavailable', mpesaConfigured: false };
 const cardStyle = {
   background: '#fff',
   border: '1px solid #e5e7eb',
@@ -39,7 +39,10 @@ export default function Investment() {
       setData({
         plans: Array.isArray(result.plans) ? result.plans : [],
         investments: Array.isArray(result.investments) ? result.investments : [],
-        withdrawals: Array.isArray(result.withdrawals) ? result.withdrawals : []
+        withdrawals: Array.isArray(result.withdrawals) ? result.withdrawals : [],
+        exchangeRate: Number(result.exchangeRate || 0),
+        exchangeRateSource: result.exchangeRateSource || 'unavailable',
+        mpesaConfigured: Boolean(result.mpesaConfigured)
       });
       setMsg('');
     } catch (error) {
@@ -52,6 +55,29 @@ export default function Investment() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    const pendingCheckouts = data.investments.flatMap(item =>
+      (item.investment_payments || [])
+        .filter(payment => payment.gateway === 'daraja_stk' && payment.status === 'pending' && payment.checkout_request_id)
+        .map(payment => payment.checkout_request_id)
+    );
+    if (!pendingCheckouts.length) return undefined;
+    const timer = setInterval(async () => {
+      const token = getToken();
+      if (token) {
+        await Promise.all(pendingCheckouts.map(checkoutRequestId =>
+          fetch('/api/mpesa/stk-status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ authToken: token, checkoutRequestId })
+          }).catch(() => null)
+        ));
+      }
+      await load();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [data.investments, load]);
 
   const preview = useMemo(() => {
     const value = Number(amount);
@@ -67,8 +93,8 @@ export default function Investment() {
       value * Number(plan.annual_interest_rate) / 100 * months / 12 * 100
     ) / 100;
 
-    return { plan, interest, total: Math.round((value + interest) * 100) / 100, months };
-  }, [amount, data.plans]);
+    return { plan, interest, total: Math.round((value + interest) * 100) / 100, months, kes: data.exchangeRate > 0 ? Math.ceil(value * data.exchangeRate) : null };
+  }, [amount, data.plans, data.exchangeRate]);
 
   async function createInvestment() {
     const value = Number(amount);
@@ -170,6 +196,7 @@ export default function Investment() {
 
       <section style={cardStyle}>
         <h2>Invest now</h2>
+        {!data.mpesaConfigured && <p role="alert">M-PESA investment payments are not configured yet. Please contact support.</p>}
         <label>
           Investment amount (USD)
           <input
@@ -189,9 +216,19 @@ export default function Investment() {
           />
         </label>
 
+        {data.exchangeRate > 0 && (
+          <p style={{ fontSize: 13, color: '#555' }}>
+            Live exchange rate: 1 USD = KES {Number(data.exchangeRate).toFixed(4)}
+            {data.exchangeRateSource === 'configured' ? ' (configured rate)' : ' (live rate)'}
+          </p>
+        )}
         {preview ? (
           <p>
             <b>{preview.plan.name}</b> · {preview.plan.annual_interest_rate}% p.a. · {preview.months} months
+            <br />
+            Investment amount: <b>{money(Number(amount))}</b>
+            <br />
+            M-PESA payment amount: <b>{preview.kes === null ? 'Exchange rate unavailable' : 'KES ' + preview.kes.toLocaleString('en-KE')}</b>
             <br />
             Expected interest: {money(preview.interest)}
             <br />
@@ -203,7 +240,7 @@ export default function Investment() {
 
         <button
           type="button"
-          disabled={!preview || busy || loading}
+          disabled={!preview || !preview.kes || !data.mpesaConfigured || busy || loading}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -214,11 +251,11 @@ export default function Investment() {
             cursor: !preview || busy ? 'not-allowed' : 'pointer'
           }}
         >
-          {busy ? 'Please wait…' : 'Create investment'}
+          {busy ? 'Sending M-PESA prompt…' : 'Confirm investment & pay with M-PESA'}
         </button>
         <p style={{ fontSize: 13, color: '#666' }}>
           New investments remain pending until payment is independently verified.
-          This form does not collect or confirm payment.
+          After you confirm, an M-PESA STK Push is sent to the Safaricom number saved in your profile. Your investment activates only after Safaricom verifies payment.
         </p>
       </section>
 
@@ -235,7 +272,9 @@ export default function Investment() {
                   <th>Principal</th>
                   <th>Interest</th>
                   <th>Maturity value</th>
+                  <th>M-PESA paid</th>
                   <th>Maturity date</th>
+                  <th>Progress</th>
                   <th>Status</th>
                   <th>Action</th>
                 </tr>
@@ -258,12 +297,38 @@ export default function Investment() {
                       <td>{money(item.principal)}</td>
                       <td>{money(item.expected_interest)}</td>
                       <td>{money(item.maturity_amount)}</td>
+                      <td>{item.payment_amount_kes ? 'KES ' + Number(item.payment_amount_kes).toLocaleString('en-KE') : '—'}</td>
                       <td>
                         {item.maturity_date
                           ? new Date(item.maturity_date).toLocaleDateString()
                           : 'Awaiting payment'}
                       </td>
-                      <td>{String(item.status || '').replace(/_/g, ' ')}</td>
+                      <td>
+                        {item.payment_status === 'paid' && item.investment_date && item.maturity_date ? (
+                          <div style={{ minWidth: 90 }}>
+                            <progress
+                              value={Math.max(0, Math.min(100,
+                                ((Date.now() - new Date(item.investment_date).getTime()) /
+                                (new Date(item.maturity_date).getTime() - new Date(item.investment_date).getTime())) * 100
+                              ))}
+                              max="100"
+                            />
+                            <small>{Math.max(0, Math.min(100, Math.floor(
+                              ((Date.now() - new Date(item.investment_date).getTime()) /
+                              (new Date(item.maturity_date).getTime() - new Date(item.investment_date).getTime())) * 100
+                            )))}%</small>
+                          </div>
+                        ) : '—'}
+                      </td>
+                      <td>
+                        {String(item.status || '').replace(/_/g, ' ')}
+                        {item.payment_status === 'pending' && <small style={{ display: 'block' }}>Awaiting M-PESA confirmation</small>}
+                        {item.investment_payments?.map(payment => (
+                          <small key={payment.id} style={{ display: 'block' }}>
+                            M-PESA: {payment.status} · {payment.mpesa_receipt || payment.checkout_request_id || payment.gateway_reference || 'Reference pending'}
+                          </small>
+                        ))}
+                      </td>
                       <td>
                         {canWithdraw ? (
                           <button

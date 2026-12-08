@@ -3,7 +3,7 @@
 // shared secret in the query string authenticates the caller.
 import { verifyCallbackSecret } from '../../../lib/daraja';
 import { createClient } from '@supabase/supabase-js';
-import { completeStk, getTransaction } from '../../../lib/mpesaStore';
+import { completeStk, getTransaction, getInvestmentPayment } from '../../../lib/mpesaStore';
 
 // Writes a line to the admin Audit log so you can SEE whether Safaricom's
 // confirmation arrived and whether it carried the M-Pesa receipt. Best-effort only.
@@ -48,9 +48,11 @@ export default async function handler(req, res) {
       }
       // Safaricom calls only once. If the callback beats the database insert made by
       // stk-push, wait briefly for the transaction row instead of losing the receipt.
-      for (let i = 0; i < 5; i += 1) {
-        if (await getTransaction(cb.CheckoutRequestID)) break;
-        await new Promise(resolve => setTimeout(resolve, 600));
+      let transaction = null;
+      for (let i = 0; i < 10; i += 1) {
+        transaction = await getTransaction(cb.CheckoutRequestID);
+        if (transaction && (transaction.purpose !== 'investment' || await getInvestmentPayment(cb.CheckoutRequestID))) break;
+        await new Promise(resolve => setTimeout(resolve, 500));
       }
       await auditLog('stk_callback', cb.CheckoutRequestID,
         `result:${cb.ResultCode} receipt:${receipt || 'NONE'} ${String(cb.ResultDesc || '').slice(0, 120)}`);

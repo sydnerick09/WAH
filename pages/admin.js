@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { useState, useEffect } from 'react';
 
 const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
@@ -2170,9 +2171,14 @@ export default function AdminPanel() {
           <div className="gw-admin-logo" style={styles.logo}>GWENO HUB</div>
           <p style={{ color: '#64748B', fontSize: 13, marginTop: 2 }}>Admin, Full Database Manager</p>
         </div>
-        <button style={{ ...styles.btn, padding: '8px 18px', fontSize: 13, width: 'auto' }} onClick={refresh}>
-          Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <Link href="/admin-investments" style={{ ...styles.btn, textDecoration: 'none', padding: '8px 18px', fontSize: 13, width: 'auto' }}>
+            Investment management
+          </Link>
+          <button style={{ ...styles.btn, padding: '8px 18px', fontSize: 13, width: 'auto' }} onClick={refresh}>
+            Refresh
+          </button>
+        </div>
       </div>
 
       <TillSettingsBar secret={secret} />
