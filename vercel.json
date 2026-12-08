@@ -6,7 +6,7 @@
   "crons": [
     {
       "path": "/api/investments/mature",
-      "schedule": "0 * * * *"
+      "schedule": "0 0 * * *"
     }
   ]
 }
