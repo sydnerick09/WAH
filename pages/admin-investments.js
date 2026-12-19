@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import Link from 'next/link';
 
-const EMPTY_DATA = { users: [], investments: [], withdrawals: [] };
+const EMPTY_DATA = { users: [], investments: [], withdrawals: [], summary: {} };
 
 export default function AdminInvestments() {
   const [secret, setSecret] = useState('');
@@ -41,7 +41,8 @@ export default function AdminInvestments() {
       setData({
         users: Array.isArray(result.users) ? result.users : [],
         investments: Array.isArray(result.investments) ? result.investments : [],
-        withdrawals: Array.isArray(result.withdrawals) ? result.withdrawals : []
+        withdrawals: Array.isArray(result.withdrawals) ? result.withdrawals : [],
+        summary: result.summary || {}
       });
       setMsg('');
     } catch (error) {
@@ -130,6 +131,7 @@ export default function AdminInvestments() {
     }}>
       <Link href="/admin">← Admin panel</Link>
       <h1>Investment management</h1>
+      <p>Review client investments, M-Pesa STK Push transactions, verified receipts and maturity payouts.</p>
 
       {!secret ? (
         <section>
@@ -229,6 +231,16 @@ export default function AdminInvestments() {
             </small>
           </section>
 
+          <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10, margin: '16px 0' }}>
+            {[
+              ['Total invested', money(data.summary.totalInvestedUsd)],
+              ['Expected interest', money(data.summary.expectedInterestUsd)],
+              ['Paid investments', data.summary.paidCount || 0],
+              ['Awaiting payment', data.summary.pendingCount || 0],
+              ['Pending payouts', data.summary.pendingPayoutCount || 0]
+            ].map(([label, value]) => <div key={label} style={{ border: '1px solid #ddd', borderRadius: 10, padding: 12 }}><small>{label}</small><div style={{ fontSize: 20, fontWeight: 700 }}>{value}</div></div>)}
+          </section>
+
           <h2>All investments ({visibleInvestments.length})</h2>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '12px 0' }}>
             <label>Minimum USD <input type="number" value={minAmount} onChange={event => setMinAmount(event.target.value)} style={{ width: 100 }} /></label>
@@ -261,6 +273,8 @@ export default function AdminInvestments() {
                   <th>Investment date</th>
                   <th>Maturity</th>
                   <th>Payment</th>
+                  <th>Payment amount</th>
+                  <th>M-Pesa phone</th>
                   <th>Daraja receipt / checkout</th>
                   <th>Status</th>
                   <th>Action</th>
@@ -280,7 +294,9 @@ export default function AdminInvestments() {
                     <td>{money(item.maturity_amount)}</td>
                     <td>{item.investment_date ? new Date(item.investment_date).toLocaleDateString() : '—'}</td>
                     <td>{item.maturity_date ? new Date(item.maturity_date).toLocaleDateString() : '—'}</td>
-                    <td>{item.payment_status}</td>
+                    <td><b>{item.payment_status || 'unknown'}</b>{item.payment_method && <small style={{ display: 'block' }}>{item.payment_method}</small>}</td>
+                    <td>{item.payment_amount_kes ? `KES ${Number(item.payment_amount_kes).toLocaleString()}` : '—'}{item.exchange_rate_usd_kes && <small style={{ display: 'block' }}>Rate: {Number(item.exchange_rate_usd_kes).toFixed(4)}</small>}</td>
+                    <td>{item.customer_phone || item.investment_payments?.[0]?.phone || '—'}</td>
                     <td>
                       {item.investment_payments?.map(payment => (
                         <div key={payment.id}>
@@ -289,6 +305,7 @@ export default function AdminInvestments() {
                           <small style={{ display: 'block' }}>Merchant: {payment.merchant_request_id || '—'}</small>
                           <small style={{ display: 'block' }}>{payment.gateway} · {payment.status} · {payment.currency || 'KES'} {payment.amount} · {payment.phone || '—'}</small>
                           <small style={{ display: 'block' }}>{payment.customer_name || ''} {payment.customer_email || ''}</small>
+                          {payment.gateway_response?.callbackDescription && <small style={{ display: 'block' }}>Callback: {payment.gateway_response.callbackDescription}</small>}
                         </div>
                       ))}
                     </td>
@@ -307,7 +324,7 @@ export default function AdminInvestments() {
                           act({ action: 'edit', investmentId: item.id, amount: Number(amount), rate: Number(rate), maturityDate: maturityDate || null });
                         }}>Edit</button>
                       )}
-                      {item.payment_status !== 'paid' ? (
+                      {item.payment_status !== 'paid' && !item.investment_payments?.some(payment => payment.gateway === 'daraja_stk' && payment.status === 'pending') ? (
                         <button
                           type="button"
                           disabled={busy}
@@ -324,7 +341,7 @@ export default function AdminInvestments() {
                         >
                           Confirm verified payment
                         </button>
-                      ) : '—'}
+                      ) : item.payment_status === 'paid' ? 'Paid' : <small>Awaiting Safaricom callback — manual confirmation disabled</small>}
                     </td>
                   </tr>
                 ))}

@@ -99,8 +99,8 @@ export default async function handler(req, res) {
       ]);
       if (userError) return res.status(500).json({ error: userError.message });
       if (!user) return res.status(404).json({ error: 'Client account not found.' });
-      const phone = normalizePhone(user.phone);
-      if (!isValidMsisdn(phone)) return res.status(400).json({ error: 'Add a valid Safaricom number (07…, 01… or 254…) to your profile before investing.' });
+      const phone = normalizePhone(req.body?.phone || '');
+      if (!isValidMsisdn(phone)) return res.status(400).json({ error: 'Enter a valid Safaricom number (07…, 01… or 254…).' });
 
       const { data: plans, error: planError } = await supabase.from('investment_plans')
         .select('*').eq('is_active', true).order('min_amount');

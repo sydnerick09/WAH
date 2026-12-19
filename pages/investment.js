@@ -14,6 +14,7 @@ const cardStyle = {
 export default function Investment() {
   const [data, setData] = useState(EMPTY_DATA);
   const [amount, setAmount] = useState('20');
+  const [phone, setPhone] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
@@ -98,6 +99,11 @@ export default function Investment() {
 
   async function createInvestment() {
     const value = Number(amount);
+    const normalizedPhone = phone.trim();
+    if (!/^(?:\+?254|0)?[71]\d{8}$/.test(normalizedPhone.replace(/[\s\-()]/g, ''))) {
+      setMsg('Enter a valid M-Pesa phone number (07XX XXX XXX or 2547XX XXX XXX).');
+      return;
+    }
     if (!Number.isFinite(value) || !preview) {
       setMsg('Enter an amount that matches an available investment plan.');
       return;
@@ -112,7 +118,7 @@ export default function Investment() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${getToken()}`
         },
-        body: JSON.stringify({ action: 'create', amount: value })
+        body: JSON.stringify({ action: 'create', amount: value, phone: normalizedPhone })
       });
       const result = await response.json();
       setMsg(response.ok
@@ -216,6 +222,27 @@ export default function Investment() {
           />
         </label>
 
+        <label style={{ display: 'block', marginTop: 14 }}>
+          M-Pesa registered phone number
+          <input
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel"
+            value={phone}
+            onChange={event => setPhone(event.target.value)}
+            placeholder="07XX XXX XXX"
+            disabled={busy}
+            style={{
+              display: 'block',
+              padding: 10,
+              marginTop: 8,
+              width: '100%',
+              maxWidth: 320,
+              boxSizing: 'border-box'
+            }}
+          />
+        </label>
+
         {data.exchangeRate > 0 && (
           <p style={{ fontSize: 13, color: '#555' }}>
             Live exchange rate: 1 USD = KES {Number(data.exchangeRate).toFixed(4)}
@@ -240,7 +267,7 @@ export default function Investment() {
 
         <button
           type="button"
-          disabled={!preview || !preview.kes || !data.mpesaConfigured || busy || loading}
+          disabled={!preview || !preview.kes || !data.mpesaConfigured || !phone.trim() || busy || loading}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -251,11 +278,11 @@ export default function Investment() {
             cursor: !preview || busy ? 'not-allowed' : 'pointer'
           }}
         >
-          {busy ? 'Sending M-PESA prompt…' : 'Confirm investment & pay with M-PESA'}
+          {busy ? 'Sending M-PESA prompt…' : 'Confirm Investment and Pay with M-Pesa'}
         </button>
         <p style={{ fontSize: 13, color: '#666' }}>
           New investments remain pending until payment is independently verified.
-          After you confirm, an M-PESA STK Push is sent to the Safaricom number saved in your profile. Your investment activates only after Safaricom verifies payment.
+          After you confirm, an M-PESA STK Push is sent to the phone number you entered. Enter your M-Pesa PIN on your phone. Your investment activates only after Safaricom's successful callback is verified.
         </p>
       </section>
 

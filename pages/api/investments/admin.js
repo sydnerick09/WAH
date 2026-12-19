@@ -83,7 +83,7 @@ export default async function handler(req, res) {
       let usersQuery = supabase.from('users')
         .select('id,full_name,email,phone')
         .order('created_at', { ascending: false })
-        .limit(100);
+        .limit(1000);
 
       if (queryText) {
         const pattern = `%${queryText}%`;
@@ -109,10 +109,20 @@ export default async function handler(req, res) {
       const error = usersError || investmentsError || withdrawalsError;
       if (error) return res.status(500).json({ error: error.message });
 
+      const investmentRows = investments || [];
+      const paidRows = investmentRows.filter(item => item.payment_status === 'paid');
+      const pendingRows = investmentRows.filter(item => item.payment_status === 'pending');
       return res.status(200).json({
         users: users || [],
-        investments: investments || [],
-        withdrawals: withdrawals || []
+        investments: investmentRows,
+        withdrawals: withdrawals || [],
+        summary: {
+          totalInvestedUsd: paidRows.reduce((sum, item) => sum + Number(item.principal || 0), 0),
+          expectedInterestUsd: paidRows.reduce((sum, item) => sum + Number(item.expected_interest || 0), 0),
+          paidCount: paidRows.length,
+          pendingCount: pendingRows.length,
+          pendingPayoutCount: (withdrawals || []).filter(item => ['pending', 'processing'].includes(item.status)).length
+        }
       });
     }
 
