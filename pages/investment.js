@@ -169,7 +169,18 @@ export default function Investment() {
   ).length;
 
   return (
-    <main style={{
+    <>
+    <style jsx global>{`
+      html, body { max-width: 100%; overflow-x: hidden; }
+      .investment-page { width: min(1050px, 100%); box-sizing: border-box; padding: clamp(12px, 3vw, 22px); }
+      .investment-page input, .investment-page button, .investment-page select { font: inherit; }
+      .investment-page input { font-size: 16px; min-height: 46px; border: 1px solid #cbd5e1; border-radius: 9px; box-sizing: border-box; }
+      .investment-page input:focus { outline: 3px solid rgba(20,108,67,.18); border-color: #146c43; }
+      .investment-page button { min-height: 48px; font-weight: 700; touch-action: manipulation; }
+      .investment-page label { display: block; font-weight: 600; }
+      @media (max-width: 640px) { .investment-page { margin: 10px auto !important; } .investment-page section { padding: 15px !important; } .investment-page table { min-width: 760px; } }
+    `}</style>
+    <main className="investment-page" style={{
       maxWidth: 1050,
       margin: '30px auto',
       padding: 18,
@@ -267,7 +278,7 @@ export default function Investment() {
 
         <button
           type="button"
-          disabled={!preview || !preview.kes || !phone.trim() || busy || loading}
+          disabled={!preview || !preview.kes || !phone.trim() || busy || loading || !data.mpesaConfigured}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -275,7 +286,7 @@ export default function Investment() {
             color: '#fff',
             border: 0,
             borderRadius: 8,
-            cursor: !preview || !preview.kes || !phone.trim() || busy || loading ? 'not-allowed' : 'pointer'
+            cursor: !preview || !preview.kes || !phone.trim() || busy || loading || !data.mpesaConfigured ? 'not-allowed' : 'pointer'
           }}
         >
           {busy ? 'Sending M-PESA prompt…' : 'Confirm Investment and Pay with M-Pesa'}
@@ -395,5 +406,6 @@ export default function Investment() {
         </p>
       )}
     </main>
+    </>
   );
 }

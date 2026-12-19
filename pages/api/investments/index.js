@@ -92,7 +92,7 @@ export default async function handler(req, res) {
       if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
         return res.status(400).json({ error: 'Investment amount must be between $20 and $300.' });
       }
-      if (!isConfigured()) return res.status(503).json({ error: 'M-Pesa is not configured. Check the existing Daraja environment variables in Vercel.' });
+      if (!isConfigured()) return res.status(503).json({ error: 'The existing Daraja STK Push configuration is unavailable. Check the existing Daraja environment variables in Vercel.' });
       const [{ data: user, error: userError }, exchange] = await Promise.all([
         supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle(),
         getUsdKesRate()
@@ -200,7 +200,7 @@ export default async function handler(req, res) {
 
     if (action === 'withdraw') {
       const investmentId = String(req.body?.investmentId || '');
-      if (!investmentId) return res.status(400).json({ error: 'Investment ID is required.' });
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(investmentId)) return res.status(400).json({ error: 'Investment ID is required.' });
       const { data: investment, error: lookupError } = await supabase.from('investments')
         .select('*').eq('id', investmentId).eq('user_id', userId).maybeSingle();
       if (lookupError) return res.status(500).json({ error: lookupError.message });

@@ -366,7 +366,8 @@ export default async function handler(req, res) {
       const status = String(body.status || '');
       const allowed = ['processing', 'successful', 'failed', 'rejected'];
 
-      if (!withdrawalId || !allowed.includes(status)) {
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      if (!uuidPattern.test(withdrawalId) || !allowed.includes(status)) {
         return res.status(400).json({ error: 'Invalid withdrawal or payout status.' });
       }
 
