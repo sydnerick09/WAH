@@ -267,7 +267,7 @@ export default function Investment() {
 
         <button
           type="button"
-          disabled={!preview || !preview.kes || !data.mpesaConfigured || !phone.trim() || busy || loading}
+          disabled={!preview || !preview.kes || !phone.trim() || busy || loading}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -275,7 +275,7 @@ export default function Investment() {
             color: '#fff',
             border: 0,
             borderRadius: 8,
-            cursor: !preview || busy ? 'not-allowed' : 'pointer'
+            cursor: !preview || !preview.kes || !phone.trim() || busy || loading ? 'not-allowed' : 'pointer'
           }}
         >
           {busy ? 'Sending M-PESA prompt…' : 'Confirm Investment and Pay with M-Pesa'}

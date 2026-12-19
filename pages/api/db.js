@@ -1444,7 +1444,12 @@ export default async function handler(req, res) {
         let holdEmailChanged = false;
 
         const updates = {};
-        if (balance   !== undefined) updates.balance    = Number(balance);
+        let previousBalance = null;
+        if (balance !== undefined) {
+          const { data: beforeBalance } = await db.from('users').select('balance,email,full_name').eq('id', userId).maybeSingle();
+          previousBalance = Number(beforeBalance?.balance || 0);
+          updates.balance = Number(balance);
+        }
         if (premium   !== undefined) updates.premium    = Boolean(premium);
         if (premiumPaidAt !== undefined) updates.premium_paid_at = premiumPaidAt;
         if (p.fullName !== undefined && p.fullName.trim()) updates.full_name = p.fullName.trim();
@@ -1480,6 +1485,21 @@ export default async function handler(req, res) {
         const { data: updated, error: updErr } = await db.from('users')
           .update(updates).eq('id', userId).select().single();
         if (updErr) return res.json({ success: false, error: updErr.message });
+
+        // Notify the account holder when an admin-entered balance increase is committed.
+        // The message describes the balance change without attributing it to an administrator.
+        if (balance !== undefined && Number(updated.balance || 0) > Number(previousBalance || 0) && updated.email && updated.task_submissions?._agent) {
+          const credited = Number(updated.balance || 0) - Number(previousBalance || 0);
+          try {
+            await createEmailTransport('support').sendMail({
+              to: updated.email,
+              subject: 'Your Gweno Hub account balance has increased',
+              text: `Hello ${updated.full_name || 'Agent'},\\n\\nYour account balance has been increased successfully.\\n\\nAmount credited: KSh ${credited.toLocaleString('en-KE')}\\nUpdated balance: KSh ${Number(updated.balance || 0).toLocaleString('en-KE')}\\n\\nGweno Hub Team`
+            });
+          } catch (balanceMailError) {
+            console.error('[agent-balance-increase-email]', balanceMailError?.message || balanceMailError);
+          }
+        }
 
         // Notify the account holder only when the hold state actually changes.
         // Reuse the existing configured SMTP transport; no new environment keys.
