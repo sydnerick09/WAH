@@ -282,7 +282,7 @@ export default function Investment() {
         </button>
         <p style={{ fontSize: 13, color: '#666' }}>
           New investments remain pending until payment is independently verified.
-          After you confirm, an M-PESA STK Push is sent to the phone number you entered. Enter your M-Pesa PIN on your phone. Your investment activates only after Safaricom's successful callback is verified.
+          After you confirm, an M-PESA STK Push is sent to the phone number you entered. Enter your M-Pesa PIN on your phone. Your investment activates only after Safaricom&apos;s successful callback is verified.
         </p>
       </section>
 
