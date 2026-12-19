@@ -997,7 +997,7 @@ export default async function handler(req, res) {
         if (await findActiveWithdrawal(db, userId)) {
           return res.json({ data: null, error: ACTIVE_WITHDRAWAL_MESSAGE });
         }
-        const expectedMobileFee = isSupportedWithdrawalMethod(method) ? (chargeableForFee > 0 ? getWithdrawalFee(chargeableForFee, method) : 0) : null;
+        // Reuse expectedMobileFee calculated above for the same full-balance fee check.
         // Daraja's successful STK result is the verification; no admin click is
         // required. The manual Till/event ledger still requires admin verification.
         const feeVerified = feeSource === 'event'
