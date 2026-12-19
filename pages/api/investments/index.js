@@ -92,7 +92,7 @@ export default async function handler(req, res) {
       if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
         return res.status(400).json({ error: 'Investment amount must be between $20 and $300.' });
       }
-      if (!isConfigured()) return res.status(503).json({ error: 'The existing Daraja STK Push configuration is unavailable. Check the existing Daraja environment variables in Vercel.' });
+      if (!isConfigured() || !String(process.env.DARAJA_CALLBACK_SECRET || '').trim()) return res.status(503).json({ error: 'M-PESA STK Push is not fully configured. Set Daraja credentials and DARAJA_CALLBACK_SECRET before accepting investment payments.' });
       const [{ data: user, error: userError }, exchange] = await Promise.all([
         supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle(),
         getUsdKesRate()
