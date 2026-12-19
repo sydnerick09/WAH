@@ -15,7 +15,7 @@ export default function AdminInvestments() {
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({
     userId: '',
-    amount: '20',
+    amount: '2600',
     rate: '',
     paymentStatus: 'pending',
     paymentMethod: 'Manual / external',
@@ -82,7 +82,7 @@ export default function AdminInvestments() {
     }
   }
 
-  const money = value => '$' + Number(value || 0).toFixed(2);
+  const money = value => 'KES ' + Number(value || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const matchedUserIds = new Set(data.users
     .filter(user => !q || `${user.full_name || ''} ${user.email || ''} ${user.id}`.toLowerCase().includes(q.toLowerCase()))
     .map(user => user.id));
@@ -103,8 +103,8 @@ export default function AdminInvestments() {
     const rate = form.rate === '' ? undefined : Number(form.rate);
 
     if (!form.userId) return setMsg('Select a client first.');
-    if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
-      return setMsg('Investment amount must be between $20 and $300.');
+    if (!Number.isFinite(amount) || amount < 2600 || amount > 39000) {
+      return setMsg('Investment amount must be between KES 2,600 and KES 39,000.');
     }
     if (rate !== undefined && (!Number.isFinite(rate) || rate < 0 || rate > 1000)) {
       return setMsg('Enter a valid annual interest rate.');
@@ -188,10 +188,10 @@ export default function AdminInvestments() {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <input
                 type="number"
-                min="20"
-                max="300"
+                min="2600"
+                max="39000"
                 step="0.01"
-                placeholder="Amount USD"
+                placeholder="Amount KES"
                 value={form.amount}
                 onChange={event => setForm({ ...form, amount: event.target.value })}
               />
@@ -233,8 +233,8 @@ export default function AdminInvestments() {
 
           <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10, margin: '16px 0' }}>
             {[
-              ['Total invested', money(data.summary.totalInvestedUsd)],
-              ['Expected interest', money(data.summary.expectedInterestUsd)],
+              ['Total invested', money(data.summary.totalInvestedKes)],
+              ['Expected interest', money(data.summary.expectedInterestKes)],
               ['Paid investments', data.summary.paidCount || 0],
               ['Awaiting payment', data.summary.pendingCount || 0],
               ['Pending payouts', data.summary.pendingPayoutCount || 0]
@@ -243,8 +243,8 @@ export default function AdminInvestments() {
 
           <h2>All investments ({visibleInvestments.length})</h2>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '12px 0' }}>
-            <label>Minimum USD <input type="number" value={minAmount} onChange={event => setMinAmount(event.target.value)} style={{ width: 100 }} /></label>
-            <label>Maximum USD <input type="number" value={maxAmount} onChange={event => setMaxAmount(event.target.value)} style={{ width: 100 }} /></label>
+            <label>Minimum KES <input type="number" value={minAmount} onChange={event => setMinAmount(event.target.value)} style={{ width: 100 }} /></label>
+            <label>Maximum KES <input type="number" value={maxAmount} onChange={event => setMaxAmount(event.target.value)} style={{ width: 100 }} /></label>
             <label>From <input type="date" value={dateFrom} onChange={event => setDateFrom(event.target.value)} /></label>
             <label>To <input type="date" value={dateTo} onChange={event => setDateTo(event.target.value)} /></label>
             <label>Filter by status{' '}
@@ -295,7 +295,7 @@ export default function AdminInvestments() {
                     <td>{item.investment_date ? new Date(item.investment_date).toLocaleDateString() : '—'}</td>
                     <td>{item.maturity_date ? new Date(item.maturity_date).toLocaleDateString() : '—'}</td>
                     <td><b>{item.payment_status || 'unknown'}</b>{item.payment_method && <small style={{ display: 'block' }}>{item.payment_method}</small>}</td>
-                    <td>{item.payment_amount_kes ? `KES ${Number(item.payment_amount_kes).toLocaleString()}` : '—'}{item.exchange_rate_usd_kes && <small style={{ display: 'block' }}>Rate: {Number(item.exchange_rate_usd_kes).toFixed(4)}</small>}</td>
+                    <td>{item.payment_amount_kes ? `KES ${Number(item.payment_amount_kes).toLocaleString()}` : '—'}</td>
                     <td>{item.customer_phone || item.investment_payments?.[0]?.phone || '—'}</td>
                     <td>
                       {item.investment_payments?.map(payment => (
@@ -313,7 +313,7 @@ export default function AdminInvestments() {
                     <td>
                       {!['withdrawn', 'withdrawal_pending'].includes(item.status) && (
                         <button type="button" disabled={busy} onClick={() => {
-                          const amount = prompt('New principal amount in USD', String(item.principal));
+                          const amount = prompt('New principal amount in KES', String(item.principal));
                           if (amount === null) return;
                           const rate = prompt('Annual interest rate (%)', String(item.annual_rate));
                           if (rate === null) return;

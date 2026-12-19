@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { verifyToken } from '../../../lib/token';
 import { createEmailTransport } from '../../../lib/emailTransport';
-import { isConfigured, isInvestmentCallbackConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
+import { isConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
 import { createTransaction } from '../../../lib/mpesaStore';
 
 const db = () => createClient(
@@ -9,24 +9,6 @@ const db = () => createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY,
   { auth: { persistSession: false } }
 );
-
-let rateCache = { value: null, at: 0 };
-async function getUsdKesRate() {
-  const fixed = Number(process.env.USD_KES_RATE || 0);
-  if (Number.isFinite(fixed) && fixed > 0) return { rate: fixed, source: 'configured' };
-  if (rateCache.value && Date.now() - rateCache.at < 15 * 60 * 1000) {
-    return { rate: rateCache.value, source: 'live-cache' };
-  }
-  const endpoint = process.env.USD_KES_RATE_URL || 'https://open.er-api.com/v6/latest/USD';
-  const response = await fetch(endpoint, { headers: { Accept: 'application/json' } });
-  const payload = await response.json().catch(() => ({}));
-  const rate = Number(payload?.rates?.KES || payload?.conversion_rates?.KES || payload?.KES);
-  if (!response.ok || !Number.isFinite(rate) || rate <= 0) {
-    throw new Error('Live USD/KES exchange rate is unavailable. Configure USD_KES_RATE.');
-  }
-  rateCache = { value: rate, at: Date.now() };
-  return { rate, source: 'live' };
-}
 
 function addMonths(date, months) {
   const result = new Date(date);
@@ -76,12 +58,8 @@ export default async function handler(req, res) {
       ]);
       const error = plansError || investmentsError || withdrawalsError;
       if (error) return res.status(500).json({ error: error.message });
-      let exchange;
-      try { exchange = await getUsdKesRate(); }
-      catch (e) { exchange = { rate: Number(process.env.USD_KES_RATE || 0), source: 'unavailable', error: e.message }; }
       return res.status(200).json({
         plans: plans || [], investments: investments || [], withdrawals: withdrawals || [],
-        exchangeRate: exchange.rate, exchangeRateSource: exchange.source,
         mpesaConfigured: isConfigured()
       });
     }
@@ -89,17 +67,11 @@ export default async function handler(req, res) {
     const action = String(req.body?.action || '');
     if (action === 'create') {
       const amount = Math.round(Number(req.body.amount) * 100) / 100;
-      if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
-        return res.status(400).json({ error: 'Investment amount must be between $20 and $300.' });
+      if (!Number.isFinite(amount) || amount < 2600 || amount > 39000) {
+        return res.status(400).json({ error: 'Investment amount must be between KES 2,600 and KES 39,000.' });
       }
-      if (!isConfigured()) return res.status(503).json({ error: 'Daraja STK Push is not configured on the server. Check DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_PASSKEY and DARAJA_SHORTCODE in Vercel, then redeploy.' });
-      if (!isInvestmentCallbackConfigured()) return res.status(503).json({ error: 'The investment payment callback is not secured/configured. Set DARAJA_CALLBACK_BASE_URL to this deployed HTTPS site and set a long random DARAJA_CALLBACK_SECRET in Vercel, then redeploy.' });
-      const [{ data: user, error: userError }, exchangeResult] = await Promise.all([
-        supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle(),
-        getUsdKesRate().then(value => ({ value })).catch(error => ({ error }))
-      ]);
-      if (exchangeResult.error) return res.status(503).json({ error: `Cannot calculate the KES payment amount: ${exchangeResult.error.message}` });
-      const exchange = exchangeResult.value;
+      if (!isConfigured()) return res.status(503).json({ error: 'The existing Daraja STK Push configuration is unavailable. Check the existing Daraja environment variables in Vercel.' });
+      const { data: user, error: userError } = await supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle();
       if (userError) return res.status(500).json({ error: userError.message });
       if (!user) return res.status(404).json({ error: 'Client account not found.' });
       const phone = normalizePhone(req.body?.phone || '');
@@ -124,8 +96,7 @@ export default async function handler(req, res) {
 
       const interest = Math.round(amount * rate / 100 * duration / 12 * 100) / 100;
       const maturityAmount = Math.round((amount + interest) * 100) / 100;
-      const kesAmount = Math.ceil(amount * exchange.rate);
-      if (!Number.isFinite(kesAmount) || kesAmount < 1) return res.status(503).json({ error: 'The USD/KES exchange rate is invalid. Configure USD_KES_RATE in Vercel.' });
+      const kesAmount = Math.round(amount * 100) / 100;
       const { data: reservation, error: reservationError } = await supabase.rpc(
         'create_pending_investment',
         {
@@ -137,7 +108,7 @@ export default async function handler(req, res) {
           p_maturity_amount: maturityAmount,
           p_duration_months: duration,
           p_payment_amount_kes: kesAmount,
-          p_exchange_rate: exchange.rate,
+          p_exchange_rate: 1,
           p_phone: phone
         }
       );
@@ -162,8 +133,7 @@ export default async function handler(req, res) {
       }
       if (!stk.ok || !stk.data?.CheckoutRequestID) {
         await supabase.from('investments').update({ payment_status: 'failed', status: 'cancelled' }).eq('id', investment.id);
-        console.error('[investment-stk] Daraja rejected STK request:', { status: stk.status, responseCode: stk.data?.ResponseCode, errorCode: stk.data?.errorCode, errorMessage: stk.data?.errorMessage, responseDescription: stk.data?.ResponseDescription });
-        return res.status(502).json({ error: stk.data?.errorMessage || stk.data?.ResponseDescription || `Safaricom did not accept the STK Push request (HTTP ${stk.status || 'unknown'}). Check the Vercel function logs for [investment-stk].` });
+        return res.status(502).json({ error: stk.data?.errorMessage || stk.data?.ResponseDescription || 'Safaricom could not start the payment prompt. Please try again.' });
       }
 
       const checkoutId = stk.data.CheckoutRequestID;
@@ -194,12 +164,12 @@ export default async function handler(req, res) {
       }
       await supabase.from('investment_audit_logs').insert({
         investment_id: investment.id, user_id: userId, action: 'daraja_stk_initiated',
-        actor_id: userId, details: { checkoutRequestId: checkoutId, kesAmount, usdAmount: amount, phone }
+        actor_id: userId, details: { checkoutRequestId: checkoutId, kesAmount, currency: 'KES', phone }
       });
       return res.status(201).json({
         success: true, investment, checkoutRequestId: checkoutId, kesAmount,
-        usdAmount: amount, exchangeRate: exchange.rate,
-        message: stk.data.CustomerMessage || 'Safaricom accepted the STK Push request. Check your phone and enter your M-PESA PIN to authorize payment.'
+        currency: 'KES',
+        message: stk.data.CustomerMessage || 'M-PESA prompt sent. Enter your PIN on your phone to authorize payment.'
       });
     }
 
@@ -236,7 +206,7 @@ export default async function handler(req, res) {
       }
       const { data: user } = await supabase.from('users').select('full_name,email').eq('id', userId).maybeSingle();
       await sendMail(user?.email, 'Investment withdrawal request received',
-        `Hello ${user?.full_name || 'Client'},\n\nWe received your withdrawal request for investment ${investment.id}. Amount: $${Number(investment.maturity_amount).toFixed(2)}. The payout is pending processing and is not yet completed.\n\nGWENO Support`);
+        `Hello ${user?.full_name || 'Client'},\n\nWe received your withdrawal request for investment ${investment.id}. Amount: KES ${Number(investment.maturity_amount).toLocaleString('en-KE')}. The payout is pending processing and is not yet completed.\n\nGWENO Support`);
       return res.status(201).json({ success: true, withdrawal });
     }
     return res.status(400).json({ error: 'Unknown action.' });

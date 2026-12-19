@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { getToken } from '../lib/auth';
 
-const EMPTY_DATA = { plans: [], investments: [], withdrawals: [], exchangeRate: 0, exchangeRateSource: 'unavailable', mpesaConfigured: false };
+const EMPTY_DATA = { plans: [], investments: [], withdrawals: [], mpesaConfigured: false };
 const cardStyle = {
   background: '#fff',
   border: '1px solid #e5e7eb',
@@ -13,12 +13,11 @@ const cardStyle = {
 
 export default function Investment() {
   const [data, setData] = useState(EMPTY_DATA);
-  const [amount, setAmount] = useState('20');
+  const [amount, setAmount] = useState('2600');
   const [phone, setPhone] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
-  const [paymentReference, setPaymentReference] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -42,8 +41,6 @@ export default function Investment() {
         plans: Array.isArray(result.plans) ? result.plans : [],
         investments: Array.isArray(result.investments) ? result.investments : [],
         withdrawals: Array.isArray(result.withdrawals) ? result.withdrawals : [],
-        exchangeRate: Number(result.exchangeRate || 0),
-        exchangeRateSource: result.exchangeRateSource || 'unavailable',
         mpesaConfigured: Boolean(result.mpesaConfigured)
       });
       setMsg('');
@@ -83,7 +80,7 @@ export default function Investment() {
 
   const preview = useMemo(() => {
     const value = Number(amount);
-    if (!Number.isFinite(value) || value < 20 || value > 300) return null;
+    if (!Number.isFinite(value) || value < 2600 || value > 39000) return null;
 
     const plan = data.plans.find(
       item => value >= Number(item.min_amount) && value <= Number(item.max_amount)
@@ -95,13 +92,12 @@ export default function Investment() {
       value * Number(plan.annual_interest_rate) / 100 * months / 12 * 100
     ) / 100;
 
-    return { plan, interest, total: Math.round((value + interest) * 100) / 100, months, kes: data.exchangeRate > 0 ? Math.ceil(value * data.exchangeRate) : null };
-  }, [amount, data.plans, data.exchangeRate]);
+    return { plan, interest, total: Math.round((value + interest) * 100) / 100, months };
+  }, [amount, data.plans]);
 
   async function createInvestment() {
     const value = Number(amount);
     const normalizedPhone = phone.trim();
-    setPaymentReference('');
     if (!/^(?:\+?254|0)?[71]\d{8}$/.test(normalizedPhone.replace(/[\s\-()]/g, ''))) {
       setMsg('Enter a valid M-Pesa phone number (07XX XXX XXX or 2547XX XXX XXX).');
       return;
@@ -111,30 +107,25 @@ export default function Investment() {
       return;
     }
 
-    const token = getToken();
-    if (!token) { setMsg('Your login session has expired. Please log in again.'); return; }
-
     setBusy(true);
-    setMsg('Contacting Safaricom M-PESA…');
+    setMsg('');
     try {
       const response = await fetch('/api/investments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
+          Authorization: `Bearer ${getToken()}`
         },
         body: JSON.stringify({ action: 'create', amount: value, phone: normalizedPhone })
       });
       const result = await response.json();
-      if (result.checkoutRequestId) setPaymentReference(result.checkoutRequestId);
       setMsg(response.ok
-        ? (result.message || 'Safaricom accepted the STK Push request. Check your phone and enter your M-PESA PIN.')
-        : (result.error || 'Unable to start the M-PESA payment.'));
+        ? (result.message || 'Investment created and is awaiting verified payment.')
+        : (result.error || 'Unable to create investment.'));
 
-      // Keep the entered phone number visible. Clear it only if the user changes it.
       if (response.ok) await load();
     } catch (error) {
-      setMsg(`Could not reach the investment payment service: ${error?.message || 'network error'}. Your phone number has been kept; please try again after checking your connection.`);
+      setMsg('Network error. Please try again.');
     } finally {
       setBusy(false);
     }
@@ -166,7 +157,7 @@ export default function Investment() {
     }
   }
 
-  const money = value => '$' + Number(value || 0).toFixed(2);
+  const money = value => 'KES ' + Number(value || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const paidInvestments = data.investments.filter(item => item.payment_status === 'paid');
   const totalInvested = paidInvestments.reduce((sum, item) => sum + Number(item.principal || 0), 0);
   const expectedInterest = paidInvestments.reduce((sum, item) => sum + Number(item.expected_interest || 0), 0);
@@ -220,14 +211,13 @@ export default function Investment() {
 
       <section style={cardStyle}>
         <h2>Invest now</h2>
-        {!data.mpesaConfigured && <p role="alert" style={{ color: '#9a3412' }}>The server currently reports that Daraja STK Push is not configured. The payment request will return a clear configuration error; ask the administrator to check the Vercel Daraja environment variables.</p>}
-        {data.exchangeRate <= 0 && <p role="alert" style={{ color: '#9a3412' }}>The USD/KES exchange rate is currently unavailable. The server will explain the issue if you submit; configure USD_KES_RATE in Vercel or restore the live rate feed.</p>}
+        {!data.mpesaConfigured && <p role="alert">M-PESA investment payments are not configured yet. Please contact support.</p>}
         <label>
-          Investment amount (USD)
+          Investment amount (KES)
           <input
             type="number"
-            min="20"
-            max="300"
+            min="2600"
+            max="39000"
             step="0.01"
             value={amount}
             onChange={event => setAmount(event.target.value)}
@@ -262,31 +252,23 @@ export default function Investment() {
           />
         </label>
 
-        {data.exchangeRate > 0 && (
-          <p style={{ fontSize: 13, color: '#555' }}>
-            Live exchange rate: 1 USD = KES {Number(data.exchangeRate).toFixed(4)}
-            {data.exchangeRateSource === 'configured' ? ' (configured rate)' : ' (live rate)'}
-          </p>
-        )}
         {preview ? (
           <p>
             <b>{preview.plan.name}</b> · {preview.plan.annual_interest_rate}% p.a. · {preview.months} months
             <br />
-            Investment amount: <b>{money(Number(amount))}</b>
-            <br />
-            M-PESA payment amount: <b>{preview.kes === null ? 'Exchange rate unavailable' : 'KES ' + preview.kes.toLocaleString('en-KE')}</b>
+            Investment amount / M-PESA payment: <b>KES {Number(amount).toLocaleString('en-KE')}</b>
             <br />
             Expected interest: {money(preview.interest)}
             <br />
             Maturity value: <b>{money(preview.total)}</b>
           </p>
         ) : (
-          <p>Enter an amount between $20 and $300 that matches an active plan.</p>
+          <p>Enter an amount between KES 2,600 and KES 39,000 that matches an active plan.</p>
         )}
 
         <button
           type="button"
-          disabled={!preview || !phone.trim() || busy || loading}
+          disabled={!preview || !phone.trim() || busy || loading || !data.mpesaConfigured}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -294,12 +276,11 @@ export default function Investment() {
             color: '#fff',
             border: 0,
             borderRadius: 8,
-            cursor: !preview || !phone.trim() || busy || loading ? 'not-allowed' : 'pointer'
+            cursor: !preview || !phone.trim() || busy || loading || !data.mpesaConfigured ? 'not-allowed' : 'pointer'
           }}
         >
           {busy ? 'Sending M-PESA prompt…' : 'Confirm Investment and Pay with M-Pesa'}
         </button>
-        {paymentReference && <p role="status">Payment reference: <code>{paymentReference}</code></p>}
         <p style={{ fontSize: 13, color: '#666' }}>
           New investments remain pending until payment is independently verified.
           After you confirm, an M-PESA STK Push is sent to the phone number you entered. Enter your M-Pesa PIN on your phone. Your investment activates only after Safaricom&apos;s successful callback is verified.

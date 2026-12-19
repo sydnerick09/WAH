@@ -29,7 +29,7 @@ async function sendConfirmation(user, investment) {
     await transport.sendMail({
       to: user.email,
       subject: 'Your GWENO investment is confirmed',
-      text: `Dear ${user.full_name || 'Client'},\n\nYour investment payment has been confirmed.\n\nInvestment ID: ${investment.id}\nPlan: ${investment.plan_name || 'Investment'}\nAmount: $${Number(investment.principal).toFixed(2)}\nInterest rate: ${investment.annual_rate}% per annum\nPeriod: ${investment.duration_months} months\nExpected interest: $${Number(investment.expected_interest).toFixed(2)}\nMaturity amount: $${Number(investment.maturity_amount).toFixed(2)}\nInvestment date: ${investment.investment_date}\nMaturity date: ${investment.maturity_date}\n\nWithdrawals are available only after maturity and subject to processing.\n\nKind regards,\nCustomer Support Team`
+      text: `Dear ${user.full_name || 'Client'},\n\nYour investment payment has been confirmed.\n\nInvestment ID: ${investment.id}\nPlan: ${investment.plan_name || 'Investment'}\nAmount: KES ${Number(investment.principal).toLocaleString('en-KE')}\nInterest rate: ${investment.annual_rate}% per annum\nPeriod: ${investment.duration_months} months\nExpected interest: KES ${Number(investment.expected_interest).toLocaleString('en-KE')}\nMaturity amount: KES ${Number(investment.maturity_amount).toLocaleString('en-KE')}\nInvestment date: ${investment.investment_date}\nMaturity date: ${investment.maturity_date}\n\nWithdrawals are available only after maturity and subject to processing.\n\nKind regards,\nCustomer Support Team`
     });
   } catch (error) {
     console.error('[investment-confirmation]', error.message);
@@ -48,7 +48,7 @@ async function sendWithdrawalUpdate(user, withdrawal, status) {
       subject: status === 'successful'
         ? 'Investment withdrawal completed'
         : 'Investment withdrawal update',
-      text: `Hello ${user.full_name || 'Client'},\n\nYour investment withdrawal ${withdrawal.id} status is ${status}. Amount: $${Number(withdrawal.payout_amount).toFixed(2)}.\n\nGWENO Support`
+      text: `Hello ${user.full_name || 'Client'},\n\nYour investment withdrawal ${withdrawal.id} status is ${status}. Amount: KES ${Number(withdrawal.payout_amount).toLocaleString('en-KE')}.\n\nGWENO Support`
     });
   } catch (error) {
     console.error('[investment-withdrawal-email]', error.message);
@@ -117,8 +117,8 @@ export default async function handler(req, res) {
         investments: investmentRows,
         withdrawals: withdrawals || [],
         summary: {
-          totalInvestedUsd: paidRows.reduce((sum, item) => sum + Number(item.principal || 0), 0),
-          expectedInterestUsd: paidRows.reduce((sum, item) => sum + Number(item.expected_interest || 0), 0),
+          totalInvestedKes: paidRows.reduce((sum, item) => sum + Number(item.principal || 0), 0),
+          expectedInterestKes: paidRows.reduce((sum, item) => sum + Number(item.expected_interest || 0), 0),
           paidCount: paidRows.length,
           pendingCount: pendingRows.length,
           pendingPayoutCount: (withdrawals || []).filter(item => ['pending', 'processing'].includes(item.status)).length
@@ -134,9 +134,9 @@ export default async function handler(req, res) {
       const amount = Math.round(Number(body.amount) * 100) / 100;
       const duration = Number(body.duration || 3);
 
-      if (!userId || !Number.isFinite(amount) || amount < 20 || amount > 300 || duration !== 3) {
+      if (!userId || !Number.isFinite(amount) || amount < 2600 || amount > 39000 || duration !== 3) {
         return res.status(400).json({
-          error: 'Select a client, an amount between $20 and $300, and a three-month term.'
+          error: 'Select a client, an amount between KES 2,600 and KES 39,000, and a three-month term.'
         });
       }
 
@@ -202,7 +202,7 @@ export default async function handler(req, res) {
           gateway: String(body.paymentMethod || 'manual').slice(0, 80),
           gateway_reference: paymentReference,
           amount,
-          currency: 'USD',
+          currency: 'KES',
           status: 'successful',
           gateway_response: { verifiedByAdmin: true, note: 'Manually verified by administrator' }
         });
@@ -283,7 +283,7 @@ export default async function handler(req, res) {
         gateway: 'manual_admin_verified',
         gateway_reference: reference.slice(0, 120),
         amount: investment.principal,
-        currency: 'USD',
+        currency: 'KES',
         status: 'successful',
         gateway_response: { verifiedByAdmin: true, note: 'Manual confirmation after independent payment verification' }
       });
@@ -329,9 +329,9 @@ export default async function handler(req, res) {
       const principal = body.amount === undefined ? Number(current.principal) : Math.round(Number(body.amount) * 100) / 100;
       const annualRate = body.rate === undefined ? Number(current.annual_rate) : Number(body.rate);
       const duration = Number(current.duration_months || 3);
-      if (!Number.isFinite(principal) || principal < 20 || principal > 300 ||
+      if (!Number.isFinite(principal) || principal < 2600 || principal > 39000 ||
           !Number.isFinite(annualRate) || annualRate < 0 || annualRate > 1000) {
-        return res.status(400).json({ error: 'Amount must be $20–$300 and annual rate must be valid.' });
+        return res.status(400).json({ error: 'Amount must be KES 2,600–KES 39,000 and annual rate must be valid.' });
       }
       const interest = Math.round(principal * annualRate / 100 * duration / 12 * 100) / 100;
       const maturityAmount = Math.round((principal + interest) * 100) / 100;
@@ -345,9 +345,7 @@ export default async function handler(req, res) {
         principal, annual_rate: annualRate, expected_interest: interest,
         maturity_amount: maturityAmount,
         maturity_date: maturityDate ? maturityDate.toISOString() : null,
-        payment_amount_kes: current.payment_status === 'pending' && current.exchange_rate_usd_kes
-          ? Math.ceil(principal * Number(current.exchange_rate_usd_kes))
-          : current.payment_amount_kes,
+        payment_amount_kes: principal,
         updated_at: now
       };
       const { data: updated, error: updateError } = await supabase.from('investments')
