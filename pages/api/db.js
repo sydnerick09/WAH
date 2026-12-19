@@ -874,6 +874,21 @@ export default async function handler(req, res) {
         return res.json({ success: true, eligible: Number(count || 0) > 0, approvedWithdrawals: Number(count || 0) });
       }
 
+      case 'getWithdrawalFeeQuote': {
+        const uid = verifyToken(p.authToken);
+        if (!uid) return res.status(403).json({ success: false, error: 'Unauthorized' });
+        const method = String(p.method || 'mpesa').toLowerCase();
+        if (!['mpesa', 'airtel'].includes(method)) return res.json({ success: false, error: 'Unsupported withdrawal method.' });
+        const { data: account, error: accountError } = await db.from('users').select('balance,task_submissions').eq('id', uid).maybeSingle();
+        if (accountError || !account) return res.json({ success: false, error: accountError?.message || 'Account not found.' });
+        const balance = Math.max(0, Number(account.balance || 0));
+        const credits = Array.isArray(account.task_submissions?._unwithdrawnCredits) ? account.task_submissions._unwithdrawnCredits : [];
+        const exemptBalance = Math.min(balance, credits.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum, x) => sum + Math.max(0, Number(x.amount || 0)), 0));
+        const chargeableBalance = Math.max(0, balance - exemptBalance);
+        const fee = chargeableBalance > 0 ? getWithdrawalFee(chargeableBalance, method) : 0;
+        return res.json({ success: true, balance, exemptBalance, chargeableBalance, fee: fee == null ? null : fee, fullyExempt: chargeableBalance <= 0 });
+      }
+
       case 'getAvailableVerifiedWithdrawalFee': {
         const uid = verifyToken(p.authToken);
         if (!uid) return res.status(403).json({ success: false, error: 'Unauthorized' });
@@ -910,7 +925,7 @@ export default async function handler(req, res) {
 
       case 'createWithdrawal': {
         const userId   = clean(p.userId, 64);
-        const { data: earningAccount } = await db.from('users').select('completed_tasks,balance').eq('id', userId).maybeSingle();
+        const { data: earningAccount } = await db.from('users').select('completed_tasks,balance,task_submissions').eq('id', userId).maybeSingle();
         if (Number(earningAccount?.completed_tasks || 0) < 1) {
           return res.json({ data: null, error: 'You must have at least one task approved and credited to your balance before you can withdraw. Please apply for an available task first.' });
         }   // from the verified session token
@@ -918,7 +933,9 @@ export default async function handler(req, res) {
         const fullName = clean(p.fullName, 80);
         const phone    = clean(p.phone, 20);
         const idNumber = clean(p.idNumber, 120); // international packs bank details here
-        const amount   = Number(p.amount);
+        // Mobile withdrawals always use the entire current available balance; client-supplied amounts are ignored.
+        const amount   = ['mpesa', 'safaricom', 'airtel'].includes(clean(p.method, 20) || 'mpesa')
+          ? Number(earningAccount?.balance || 0) : Number(p.amount);
         const feeRef   = clean(p.feeRef, 64);    // STK CheckoutRequestID of the paid fee
         // Reject malformed withdrawal requests server-side.
         if (!nonEmpty(userId))          return res.json({ data: null, error: 'Missing user.' });
@@ -926,14 +943,28 @@ export default async function handler(req, res) {
         if (!['mpesa', 'safaricom', 'airtel'].includes(method)) return res.json({ data: null, error: 'Unsupported withdrawal method.' });
         if (['mpesa', 'safaricom', 'airtel'].includes(method) && !isPhone(phone)) return res.json({ data: null, error: 'A valid phone number is required.' });
         if (!isPositiveNumber(amount))  return res.json({ data: null, error: 'A valid amount is required.' });
-        if (['mpesa', 'safaricom', 'airtel'].includes(method) && (!Number.isInteger(amount) || amount < 100 || amount > 40000 || amount > Number(earningAccount?.balance || 0))) {
-          return res.json({ data: null, error: 'Choose a mobile withdrawal amount from KES 100 up to your available balance, with a maximum of KES 40,000.' });
+        if (['mpesa', 'safaricom', 'airtel'].includes(method) && (!Number.isInteger(amount) || amount < 1 || amount > 40000)) {
+          return res.json({ data: null, error: 'Your full available mobile-withdrawal balance must be between KES 1 and KES 40,000.' });
         }
 
         // ── Enforce a real, verified, single-use Daraja withdrawal-fee payment ──
         // The fee must have been paid via M-Pesa STK (recorded server-side by the
         // Daraja callback in mpesa_transactions), belong to THIS user, and not
         // already be linked to another withdrawal. Cannot be bypassed by the client.
+        const creditsForFee = Array.isArray(earningAccount?.task_submissions?._unwithdrawnCredits) ? earningAccount.task_submissions._unwithdrawnCredits : [];
+        const exemptForFee = Math.min(amount, creditsForFee.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum, x) => sum + Math.max(0, Number(x.amount || 0)), 0));
+        const chargeableForFee = Math.max(0, amount - exemptForFee);
+        const expectedMobileFee = isSupportedWithdrawalMethod(method) && chargeableForFee > 0 ? getWithdrawalFee(chargeableForFee, method) : 0;
+        if (!nonEmpty(feeRef) && expectedMobileFee === 0) {
+          if (await findActiveWithdrawal(db, userId)) return res.json({ data:null, error:ACTIVE_WITHDRAWAL_MESSAGE });
+          // Earnings from the designated general-knowledge tasks are exempt.
+          const deadline = Date.now() + 2 * 60 * 60 * 1000;
+          const { data: exemptWd, error: exemptErr } = await db.from('withdrawal_requests').insert({ user_id:userId, full_name:fullName, phone, id_number:idNumber, amount, status:'pending', withdrawal_method:method, deadline, requested_at:new Date().toISOString() }).select().single();
+          if (exemptErr) return res.json({ data:null, error:exemptErr.message });
+          await logAction(db, { action:'withdrawal_fee_exempt', entity:'withdrawal', entityId:exemptWd.id, detail:`method:${method} amount:${amount} exempt:${exemptForFee}` });
+          try { const { data: account } = await db.from('users').select('email,full_name').eq('id',userId).maybeSingle(); await sendWithdrawalEmails(db,{withdrawalId:exemptWd.id,fullName,accountName:account?.full_name,email:account?.email,amount,method,phone,feeAmount:0,receipt:'',checkoutRequestId:''}); } catch(mailErr) { console.error('[withdrawal-email]',mailErr?.message||mailErr); }
+          return res.json({ data:normWd(exemptWd) });
+        }
         if (!nonEmpty(feeRef)) {
           await logAction(db, { action: 'withdrawal_fee_missing', entity: 'withdrawal', entityId: userId, detail: `method:${method} — no fee reference` });
           return res.json({ data: null, error: 'A verified withdrawal-fee payment is required before submitting.' });
@@ -966,7 +997,7 @@ export default async function handler(req, res) {
         if (await findActiveWithdrawal(db, userId)) {
           return res.json({ data: null, error: ACTIVE_WITHDRAWAL_MESSAGE });
         }
-        const expectedMobileFee = isSupportedWithdrawalMethod(method) ? getWithdrawalFee(amount, method) : null;
+        const expectedMobileFee = isSupportedWithdrawalMethod(method) ? (chargeableForFee > 0 ? getWithdrawalFee(chargeableForFee, method) : 0) : null;
         // Daraja's successful STK result is the verification; no admin click is
         // required. The manual Till/event ledger still requires admin verification.
         const feeVerified = feeSource === 'event'
@@ -1713,14 +1744,17 @@ export default async function handler(req, res) {
         }
         if (p.status !== undefined) {
           try {
-            const { data: owner } = await db.from('users').select('email,full_name,premium,premium_paid_at').eq('id', wUp.user_id).maybeSingle();
+            const { data: owner } = await db.from('users').select('email,full_name,premium,premium_paid_at,task_submissions').eq('id', wUp.user_id).maybeSingle();
             if (owner?.email) {
               const transport = createEmailTransport('withdrawal');
               const statusText = String(wUp.status || p.status);
               const isNewApproval = newlyApprovedNormalWithdrawal;
               const premiumPaidAt = Number(owner.premium_paid_at || 0);
               const hasActivePremium = Boolean(owner.premium && premiumPaidAt && Date.now() <= premiumPaidAt + ONE_MONTH_MS);
-              const needsPremium = isNewApproval && !hasActivePremium;
+              const unwithdrawn = Array.isArray(owner.task_submissions?._unwithdrawnCredits) ? owner.task_submissions._unwithdrawnCredits : [];
+              const exemptEarnings = unwithdrawn.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum,x) => sum + Math.max(0,Number(x.amount || 0)),0);
+              const nonExemptEarnings = Math.max(0, Number(wUp.amount || 0) - Math.min(Number(wUp.amount || 0), exemptEarnings));
+              const needsPremium = isNewApproval && !hasActivePremium && nonExemptEarnings > 0;
               const baseUrl = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
               const premiumText = needsPremium
                 ? `\n\nYour withdrawal request has been approved by our administration team. To proceed with receiving your funds, please upgrade to Gweno Hub Premium if you have not already done so. Sign in to your account and open the Premium Upgrade section: ${baseUrl}/premium\n\nPlease note that approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.`
@@ -1763,7 +1797,18 @@ export default async function handler(req, res) {
               await db.from('users').update({ task_submissions: userSubs }).eq('id', wd.user_id);
             } else {
               const oldBalance = Number(u.balance || 0); const newBalance = Math.max(0, oldBalance - amount);
-              if (newBalance <= 0) userSubs._unwithdrawnCredits = [];
+              // Consume the oldest tracked earnings first so a later withdrawal
+              // cannot reuse an already-paid general-knowledge exemption.
+              let remainingToConsume = amount;
+              const credits = (Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [])
+                .map(item => ({ ...item, amount: Math.max(0, Number(item.amount || 0)) }))
+                .sort((a,b) => Number(a.creditedAt || 0) - Number(b.creditedAt || 0));
+              const remainingCredits = credits.map(item => {
+                const consumed = Math.min(item.amount, remainingToConsume);
+                remainingToConsume -= consumed;
+                return { ...item, amount: item.amount - consumed };
+              }).filter(item => item.amount > 0);
+              userSubs._unwithdrawnCredits = newBalance > 0 ? remainingCredits : [];
               await db.from('users').update({ balance: newBalance, task_submissions: userSubs }).eq('id', wd.user_id);
             }
           }
@@ -1995,9 +2040,15 @@ export default async function handler(req, res) {
           if (sub.user_id && reward > 0) {
             const { data: w } = await db.from('users').select('balance, completed_tasks').eq('id', sub.user_id).maybeSingle();
             if (w) {
+              const { data: ledgerUser } = await db.from('users').select('task_submissions').eq('id', sub.user_id).maybeSingle();
+              const ledgerSubs = { ...(ledgerUser?.task_submissions || {}) };
+              const ledgerCredits = Array.isArray(ledgerSubs._unwithdrawnCredits) ? ledgerSubs._unwithdrawnCredits : [];
+              if (!ledgerCredits.some(item => String(item.id) === String(sub.id))) ledgerCredits.push({ id: String(sub.id), amount: reward, creditedAt: Date.now(), taskId: String(sub.task_id || ''), sourceType: 'existing_task' });
+              ledgerSubs._unwithdrawnCredits = ledgerCredits;
               const { error: rewardError } = await db.from('users').update({
                 balance:         Number(w.balance || 0) + reward,
                 completed_tasks: Number(w.completed_tasks || 0) + 1,
+                task_submissions: ledgerSubs,
               }).eq('id', sub.user_id);
               if (rewardError) return res.json({ success: false, error: `Could not credit task earnings: ${rewardError.message}` });
             }
@@ -2576,31 +2627,35 @@ Gweno Hub Team` });
         const reward = Number(sub.reward || 0);
         let creditUser = null;   // { email, name, newBalance, unsubscribed } when credited
         if (isNewApproval) {
-          if (sub.user_id && reward > 0) {
-            const { data: u } = await db.from('users')
-              .select('balance,completed_tasks,email,full_name,unsubscribed,task_submissions').eq('id', sub.user_id).maybeSingle();
-            if (u) {
-              const newBalance = Number(u.balance || 0) + reward;
-              const userSubs = { ...(u.task_submissions || {}) };
-              const credits = Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [];
-              const creditId = String(sub.id);
-              if (!credits.some(item => String(item.id) === creditId)) {
-                credits.push({ id: creditId, amount: reward, creditedAt: Date.now(), reminderSentAt: null });
+          const isGeneralKnowledge = String(sub.task_id || '').startsWith('gk_');
+          if (isGeneralKnowledge) {
+            // A database function locks the submission and user row, enforces the
+            // collective rolling 24-hour cap, and credits exactly once atomically.
+            const { data: result, error: rpcError } = await db.rpc('gweno_approve_general_knowledge_submission', { p_submission_id: Number(sub.id) });
+            if (rpcError) return res.json({ success: false, error: `Could not approve this general-knowledge task: ${rpcError.message}. Apply the GWENO general-knowledge migration first.` });
+            if (!result?.success) return res.json({ success: false, error: result?.error || 'The client has reached the limit of three general-knowledge tasks in 24 hours.' });
+            const { data: u } = await db.from('users').select('email,full_name,unsubscribed').eq('id', sub.user_id).maybeSingle();
+            creditUser = { email: u?.email, name: u?.full_name, previousBalance: Number(result.previous_balance || 0), newBalance: Number(result.new_balance || 0), unsubscribed: !!u?.unsubscribed };
+          } else {
+            if (sub.user_id && reward > 0) {
+              const { data: u } = await db.from('users')
+                .select('balance,completed_tasks,email,full_name,unsubscribed,task_submissions').eq('id', sub.user_id).maybeSingle();
+              if (u) {
+                const newBalance = Number(u.balance || 0) + reward;
+                const userSubs = { ...(u.task_submissions || {}) };
+                const credits = Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [];
+                const creditId = String(sub.id);
+                if (!credits.some(item => String(item.id) === creditId)) credits.push({ id: creditId, amount: reward, creditedAt: Date.now(), reminderSentAt: null, taskId: String(sub.task_id || ''), sourceType: 'existing_task' });
+                userSubs._unwithdrawnCredits = credits;
+                const { error: balErr } = await db.from('users').update({ balance: newBalance, completed_tasks: Number(u.completed_tasks || 0) + 1, task_submissions: userSubs }).eq('id', sub.user_id);
+                if (balErr) return res.json({ success: false, error: `Could not credit task earnings: ${balErr.message}` });
+                creditUser = { email: u.email, name: u.full_name, previousBalance: Number(u.balance || 0), newBalance, unsubscribed: !!u.unsubscribed };
               }
-              userSubs._unwithdrawnCredits = credits;
-              const { error: balErr } = await db.from('users').update({
-                balance:         newBalance,
-                completed_tasks: Number(u.completed_tasks || 0) + 1,
-                task_submissions: userSubs,
-              }).eq('id', sub.user_id);
-              if (balErr) return res.json({ success: false, error: `Could not credit task earnings: ${balErr.message}` });
-              creditUser = { email: u.email, name: u.full_name, previousBalance: Number(u.balance || 0), newBalance, unsubscribed: !!u.unsubscribed };
             }
-          }
-          if (sub.task_id) {
-            const { data: t } = await db.from('tasks')
-              .select('claimed').eq('id', sub.task_id).maybeSingle();
-            if (t) await db.from('tasks').update({ claimed: Number(t.claimed || 0) + 1 }).eq('id', sub.task_id);
+            if (sub.task_id) {
+              const { data: t } = await db.from('tasks').select('claimed').eq('id', sub.task_id).maybeSingle();
+              if (t) await db.from('tasks').update({ claimed: Number(t.claimed || 0) + 1 }).eq('id', sub.task_id);
+            }
           }
         }
 

@@ -69,12 +69,15 @@ export default async function handler(req, res) {
     // Mobile withdrawal fees are calculated server-side from the selected
     // withdrawal amount, never from a fee amount supplied by the browser.
     if (isSupportedWithdrawalMethod(withdrawalMethod)) {
-      const requestedWithdrawalAmount = Number(req.body?.withdrawalAmount);
+      const requestedWithdrawalAmount = Number(u.balance || 0);
       const availableBalance = Number(u.balance || 0);
-      if (!Number.isInteger(requestedWithdrawalAmount) || requestedWithdrawalAmount < 100 || requestedWithdrawalAmount > availableBalance || requestedWithdrawalAmount > 40000) {
-        return res.json({ success: false, message: 'Choose a withdrawal amount from KES 100 up to your available balance (maximum KES 40,000 for mobile withdrawals).' });
+      if (!Number.isInteger(requestedWithdrawalAmount) || requestedWithdrawalAmount < 100 || requestedWithdrawalAmount > 40000) {
+        return res.json({ success: false, message: 'Your full available balance must be between KES 100 and KES 40,000 for mobile withdrawals.' });
       }
-      const expectedFee = getWithdrawalFee(requestedWithdrawalAmount, withdrawalMethod);
+      const earningCredits = Array.isArray(u.task_submissions?._unwithdrawnCredits) ? u.task_submissions._unwithdrawnCredits : [];
+      const exemptBalance = Math.min(availableBalance, earningCredits.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum, x) => sum + Math.max(0, Number(x.amount || 0)), 0));
+      const chargeableBalance = Math.max(0, availableBalance - exemptBalance);
+      const expectedFee = chargeableBalance > 0 ? getWithdrawalFee(chargeableBalance, withdrawalMethod) : 0;
       if (expectedFee === null) {
         return res.json({ success: false, message: 'This withdrawal method is unavailable for the selected amount.' });
       }

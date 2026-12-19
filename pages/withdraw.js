@@ -46,6 +46,14 @@ async function getAvailableVerifiedWithdrawalFee(expectedFee) {
   return payload?.fee || null;
 }
 
+
+async function getWithdrawalFeeQuote(method) {
+  const response = await fetch('/api/db', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'getWithdrawalFeeQuote', authToken: getToken(), method }) });
+  const payload = await response.json();
+  if (!response.ok || !payload?.success) throw new Error(payload?.error || 'Could not calculate your withdrawal fee.');
+  return payload;
+}
+
 // ── Worldwide bank directory (icon, sample account format, validator) ──────────
 const COUNTRY_META = {
   GB: { country: 'United Kingdom', ph: 'GB29 NWBK 6016 1331 9268 19',   re: /^GB[0-9A-Z]{6,30}$/i },
@@ -187,17 +195,16 @@ function MpesaFlow({ user }) {
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [phone,    setPhone]    = useState(user?.phone || '');
   const [idNumber, setIdNumber] = useState('');
-  const [withdrawalAmount, setWithdrawalAmount] = useState(() => {
-    const balance = Number(user?.balance || 0);
-    return balance >= 100 ? String(Math.min(balance, 1000)) : '';
-  });
   const [errors,   setErrors]   = useState({});
   const [loading,  setLoading]  = useState(false);
+  const [feeQuote, setFeeQuote] = useState(null);
+
+  useEffect(() => { getWithdrawalFeeQuote('mpesa').then(setFeeQuote).catch(err => setErrors({ form: err.message })); }, [user?.id, user?.balance]);
 
   const balanceAmount = Number(user?.balance || 0);
-  const selectedAmount = Number(withdrawalAmount);
-  const amountValid = Number.isInteger(selectedAmount) && selectedAmount >= 100 && selectedAmount <= balanceAmount && selectedAmount <= MOBILE_WITHDRAWAL_MAX_KES;
-  const FEE_KES = amountValid ? getWithdrawalFee(selectedAmount, 'mpesa') : null;
+  const selectedAmount = balanceAmount;
+  const amountValid = Number.isInteger(selectedAmount) && selectedAmount >= 100 && selectedAmount <= MOBILE_WITHDRAWAL_MAX_KES;
+  const FEE_KES = feeQuote ? feeQuote.fee : (amountValid ? getWithdrawalFee(selectedAmount, 'mpesa') : null);
 
   // A balance above KES 40,000 must use the bank withdrawal flow.
   useEffect(() => {
@@ -226,7 +233,6 @@ function MpesaFlow({ user }) {
     if (!fullName.trim()) errs.fullName = 'Full name is required';
     if (!phone.trim()) errs.phone = 'Phone number is required';
     else if (!isValidKenyanMobilePhone(phone)) errs.phone = 'Enter a valid Kenyan phone number (07/01XXXXXXXX or +2547/+2541XXXXXXXX)';
-    if (!amountValid) errs.amount = `Enter an amount from KES 100 up to your available balance (maximum KES ${Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES).toLocaleString()}).`;
     if (!idNumber.trim()) errs.idNumber = 'National ID number is required';
     else if (!isValidKenyanNationalId(idNumber)) errs.idNumber = 'National ID must be 8 to 10 digits';
 
@@ -245,6 +251,7 @@ function MpesaFlow({ user }) {
       return;
     }
     setLoading(false);
+    if (Number(FEE_KES) === 0) { await handleFeeSuccess({}); return; }
     if (existingFee?.checkoutRequestId) {
       await handleFeeSuccess({ checkoutRequestId: existingFee.checkoutRequestId, manuallyVerified: true });
       return;
@@ -254,7 +261,7 @@ function MpesaFlow({ user }) {
 
   async function handleFeeSuccess(d) {
     const verifiedFeeRef = d?.checkoutRequestId || '';
-    if (!verifiedFeeRef) {
+    if (!verifiedFeeRef && Number(FEE_KES) !== 0) {
       setErrors({ form: 'Payment was completed but no payment reference was returned. Please contact support.' });
       setStep('form');
       return;
@@ -337,7 +344,7 @@ function MpesaFlow({ user }) {
       {step === 'form' && (
         <>
           <div className="pay-message" style={{ borderColor: 'var(--mpesa-green)', background: '#f9fafb', marginBottom: 20 }}>
-            Fill in your withdrawal details correctly. These details are used to process your request. After you submit the form, you will be asked to pay the withdrawal fee of <strong>KES {FEE_KES == null ? '—' : FEE_KES.toLocaleString()}</strong>.
+            Fill in your withdrawal details correctly. These details are used to process your request. Your withdrawal fee is <strong>{FEE_KES == null ? 'being calculated' : Number(FEE_KES) === 0 ? 'KES 0 (exempt)' : `KES ${FEE_KES.toLocaleString()}`}</strong>.
           </div>
 
           <div className="pay-message" style={{ borderColor: '#1f2937', background: '#f9fafb', marginBottom: 20, fontSize: 13 }}>
@@ -357,21 +364,7 @@ function MpesaFlow({ user }) {
              style={{ borderColor: errors.phone ? '#4b5563' : undefined }} />
           {errors.phone && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.phone}</div>}
 
-          <div className="pay-phone-label" style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 7 }}><Icon name="cash" size={16} /> Withdrawal Amount (KES)</div>
-          <input className="pay-phone-input" type="number" inputMode="numeric" min={100} max={Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES)} step={1} value={withdrawalAmount}
-            onChange={e => { setWithdrawalAmount(e.target.value); setErrors(p => ({ ...p, amount: undefined })); }}
-            placeholder="Enter amount to withdraw" style={{ borderColor: errors.amount ? '#4b5563' : undefined }} />
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 9 }}>
-            {[100, 500, 1000, 2000, 5000].filter(v => v <= Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES)).map(v => (
-              <button key={v} type="button" onClick={() => { setWithdrawalAmount(String(v)); setErrors(p => ({ ...p, amount: undefined })); }}
-                style={{ border: '1px solid #d1d5db', borderRadius: 8, padding: '7px 10px', background: Number(withdrawalAmount) === v ? '#111827' : '#fff', color: Number(withdrawalAmount) === v ? '#fff' : '#111827', cursor: 'pointer', fontSize: 12 }}>
-                KES {v.toLocaleString()}
-              </button>
-            ))}
-            {balanceAmount >= 100 && balanceAmount <= MOBILE_WITHDRAWAL_MAX_KES && <button type="button" onClick={() => { setWithdrawalAmount(String(balanceAmount)); setErrors(p => ({ ...p, amount: undefined })); }} style={{ border: '1px solid #d1d5db', borderRadius: 8, padding: '7px 10px', background: Number(withdrawalAmount) === balanceAmount ? '#111827' : '#fff', color: Number(withdrawalAmount) === balanceAmount ? '#fff' : '#111827', cursor: 'pointer', fontSize: 12 }}>Maximum</button>}
-          </div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>Available balance: KES {balanceAmount.toLocaleString()}. Minimum withdrawal: KES 100.</div>
-          {errors.amount && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.amount}</div>}
+          <div className="pay-message" style={{ marginTop: 16 }}>Your entire available withdrawable balance of <strong>KES {balanceAmount.toLocaleString('en-KE')}</strong> will be withdrawn.</div>
 
           <div className="pay-phone-label" style={{ marginTop: 16 }}>National ID Number</div>
           <input className="pay-phone-input" type="text" inputMode="numeric" autoComplete="off" maxLength={10} value={idNumber}
@@ -380,7 +373,7 @@ function MpesaFlow({ user }) {
           {errors.idNumber && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.idNumber}</div>}
 
           {errors.form && <div style={{ color: '#4b5563', fontSize: 13, marginTop: 10 }}>{errors.form}</div>}
-          <button className="pay-btn" style={{ background: '#000000', marginTop: 16, opacity: loading ? 0.7 : 1 }} onClick={handleSubmitForm} disabled={loading}>
+          <button className="pay-btn" style={{ background: '#000000', marginTop: 16, opacity: loading ? 0.7 : 1 }} onClick={handleSubmitForm} disabled={loading || !feeQuote}>
             {loading ? <><span className="spinner" /> Processing…</> : <><Icon name="cash" size={16} /> Submit Details & Continue to Payment</>}
           </button>
           <div className="pay-secure" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}><Icon name="lock" size={13} /> Your details are encrypted and secure</div>
@@ -475,17 +468,16 @@ function AirtelFlow({ user }) {
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [airtelPhone, setAirtelPhone]    = useState(user?.phone || '');
   const [idNumber, setIdNumber] = useState('');
-  const [withdrawalAmount, setWithdrawalAmount] = useState(() => {
-    const balance = Number(user?.balance || 0);
-    return balance >= 100 ? String(Math.min(balance, 1000)) : '';
-  });
   const [errors,   setErrors]   = useState({});
   const [loading,  setLoading]  = useState(false);
+  const [feeQuote, setFeeQuote] = useState(null);
+
+  useEffect(() => { getWithdrawalFeeQuote('airtel').then(setFeeQuote).catch(err => setErrors({ form: err.message })); }, [user?.id, user?.balance]);
 
   const balanceAmount = Number(user?.balance || 0);
-  const selectedAmount = Number(withdrawalAmount);
-  const amountValid = Number.isInteger(selectedAmount) && selectedAmount >= 100 && selectedAmount <= balanceAmount && selectedAmount <= MOBILE_WITHDRAWAL_MAX_KES;
-  const FEE_KES = amountValid ? getWithdrawalFee(selectedAmount, 'airtel') : null;
+  const selectedAmount = balanceAmount;
+  const amountValid = Number.isInteger(selectedAmount) && selectedAmount >= 100 && selectedAmount <= MOBILE_WITHDRAWAL_MAX_KES;
+  const FEE_KES = feeQuote ? feeQuote.fee : (amountValid ? getWithdrawalFee(selectedAmount, 'airtel') : null);
 
   // A balance above KES 40,000 must use the bank withdrawal flow.
   useEffect(() => {
@@ -514,7 +506,6 @@ function AirtelFlow({ user }) {
     if (!fullName.trim()) errs.fullName = 'Full name is required';
     if (!airtelPhone.trim()) errs.phone = 'Phone number is required';
     else if (!isValidKenyanMobilePhone(airtelPhone)) errs.phone = 'Enter a valid Kenyan phone number (07/01XXXXXXXX or +2547/+2541XXXXXXXX)';
-    if (!amountValid) errs.amount = `Enter an amount from KES 100 up to your available balance (maximum KES ${Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES).toLocaleString()}).`;
     if (!idNumber.trim()) errs.idNumber = 'National ID number is required';
     else if (!isValidKenyanNationalId(idNumber)) errs.idNumber = 'National ID must be 8 to 10 digits';
 
@@ -533,6 +524,7 @@ function AirtelFlow({ user }) {
       return;
     }
     setLoading(false);
+    if (Number(FEE_KES) === 0) { await handleFeeSuccess({}); return; }
     if (existingFee?.checkoutRequestId) {
       await handleFeeSuccess({ checkoutRequestId: existingFee.checkoutRequestId, manuallyVerified: true });
       return;
@@ -542,7 +534,7 @@ function AirtelFlow({ user }) {
 
   async function handleFeeSuccess(d) {
     const verifiedFeeRef = d?.checkoutRequestId || '';
-    if (!verifiedFeeRef) {
+    if (!verifiedFeeRef && Number(FEE_KES) !== 0) {
       setErrors({ form: 'Payment was completed but no payment reference was returned. Please contact support.' });
       setStep('form');
       return;
@@ -625,7 +617,7 @@ function AirtelFlow({ user }) {
       {step === 'form' && (
         <>
           <div className="pay-message" style={{ borderColor: '#E4002B', background: '#f9fafb', marginBottom: 20 }}>
-            Fill in your withdrawal details correctly. These details are used to process your request. After you submit the form, you will be asked to pay the withdrawal fee of <strong>KES {FEE_KES == null ? '—' : FEE_KES.toLocaleString()}</strong>.
+            Fill in your withdrawal details correctly. These details are used to process your request. Your withdrawal fee is <strong>{FEE_KES == null ? 'being calculated' : Number(FEE_KES) === 0 ? 'KES 0 (exempt)' : `KES ${FEE_KES.toLocaleString()}`}</strong>.
           </div>
 
           <div className="pay-message" style={{ borderColor: '#1f2937', background: '#f9fafb', marginBottom: 20, fontSize: 13 }}>
@@ -645,21 +637,7 @@ function AirtelFlow({ user }) {
              style={{ borderColor: errors.phone ? '#4b5563' : undefined }} />
           {errors.phone && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.phone}</div>}
 
-          <div className="pay-phone-label" style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 7 }}><Icon name="cash" size={16} /> Withdrawal Amount (KES)</div>
-          <input className="pay-phone-input" type="number" inputMode="numeric" min={100} max={Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES)} step={1} value={withdrawalAmount}
-            onChange={e => { setWithdrawalAmount(e.target.value); setErrors(p => ({ ...p, amount: undefined })); }}
-            placeholder="Enter amount to withdraw" style={{ borderColor: errors.amount ? '#4b5563' : undefined }} />
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 9 }}>
-            {[100, 500, 1000, 2000, 5000].filter(v => v <= Math.min(balanceAmount, MOBILE_WITHDRAWAL_MAX_KES)).map(v => (
-              <button key={v} type="button" onClick={() => { setWithdrawalAmount(String(v)); setErrors(p => ({ ...p, amount: undefined })); }}
-                style={{ border: '1px solid #d1d5db', borderRadius: 8, padding: '7px 10px', background: Number(withdrawalAmount) === v ? '#111827' : '#fff', color: Number(withdrawalAmount) === v ? '#fff' : '#111827', cursor: 'pointer', fontSize: 12 }}>
-                KES {v.toLocaleString()}
-              </button>
-            ))}
-            {balanceAmount >= 100 && balanceAmount <= MOBILE_WITHDRAWAL_MAX_KES && <button type="button" onClick={() => { setWithdrawalAmount(String(balanceAmount)); setErrors(p => ({ ...p, amount: undefined })); }} style={{ border: '1px solid #d1d5db', borderRadius: 8, padding: '7px 10px', background: Number(withdrawalAmount) === balanceAmount ? '#111827' : '#fff', color: Number(withdrawalAmount) === balanceAmount ? '#fff' : '#111827', cursor: 'pointer', fontSize: 12 }}>Maximum</button>}
-          </div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>Available balance: KES {balanceAmount.toLocaleString()}. Minimum withdrawal: KES 100.</div>
-          {errors.amount && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.amount}</div>}
+          <div className="pay-message" style={{ marginTop: 16 }}>Your entire available withdrawable balance of <strong>KES {balanceAmount.toLocaleString('en-KE')}</strong> will be withdrawn.</div>
 
           <div className="pay-phone-label" style={{ marginTop: 16 }}>National ID Number</div>
           <input className="pay-phone-input" type="text" inputMode="numeric" autoComplete="off" maxLength={10} value={idNumber}
@@ -668,7 +646,7 @@ function AirtelFlow({ user }) {
           {errors.idNumber && <div style={{ color: '#4b5563', fontSize: 12, marginTop: 4 }}>{errors.idNumber}</div>}
 
           {errors.form && <div style={{ color: '#4b5563', fontSize: 13, marginTop: 10 }}>{errors.form}</div>}
-          <button className="pay-btn" style={{ background: '#000000', marginTop: 16, opacity: loading ? 0.7 : 1 }} onClick={handleSubmitForm} disabled={loading}>
+          <button className="pay-btn" style={{ background: '#000000', marginTop: 16, opacity: loading ? 0.7 : 1 }} onClick={handleSubmitForm} disabled={loading || !feeQuote}>
             {loading ? <><span className="spinner" /> Processing…</> : <><Icon name="cash" size={16} /> Submit Details & Continue to Payment</>}
           </button>
           <div className="pay-secure" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}><Icon name="lock" size={13} /> Your details are encrypted and secure</div>
