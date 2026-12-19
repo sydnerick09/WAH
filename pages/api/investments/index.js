@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { verifyToken } from '../../../lib/token';
 import { createEmailTransport } from '../../../lib/emailTransport';
-import { darajaConfig, isConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
+import { isConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
 import { createTransaction } from '../../../lib/mpesaStore';
 
 const db = () => createClient(
@@ -82,7 +82,7 @@ export default async function handler(req, res) {
       return res.status(200).json({
         plans: plans || [], investments: investments || [], withdrawals: withdrawals || [],
         exchangeRate: exchange.rate, exchangeRateSource: exchange.source,
-        mpesaConfigured: isConfigured() && Boolean(darajaConfig().callbackSecret)
+        mpesaConfigured: isConfigured()
       });
     }
 
@@ -92,7 +92,7 @@ export default async function handler(req, res) {
       if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
         return res.status(400).json({ error: 'Investment amount must be between $20 and $300.' });
       }
-      if (!isConfigured() || !darajaConfig().callbackSecret) return res.status(503).json({ error: 'M-PESA investment payments are not fully configured. Set Daraja credentials and DARAJA_CALLBACK_SECRET, then contact support.' });
+      if (!isConfigured()) return res.status(503).json({ error: 'M-Pesa is not configured. Check the existing Daraja environment variables in Vercel.' });
       const [{ data: user, error: userError }, exchange] = await Promise.all([
         supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle(),
         getUsdKesRate()
