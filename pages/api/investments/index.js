@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { verifyToken } from '../../../lib/token';
 import { createEmailTransport } from '../../../lib/emailTransport';
-import { isConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
+import { isConfigured, isInvestmentCallbackConfigured, isValidMsisdn, normalizePhone, stkPush } from '../../../lib/daraja';
 import { createTransaction } from '../../../lib/mpesaStore';
 
 const db = () => createClient(
@@ -92,11 +92,14 @@ export default async function handler(req, res) {
       if (!Number.isFinite(amount) || amount < 20 || amount > 300) {
         return res.status(400).json({ error: 'Investment amount must be between $20 and $300.' });
       }
-      if (!isConfigured() || !String(process.env.DARAJA_CALLBACK_SECRET || '').trim()) return res.status(503).json({ error: 'M-PESA STK Push is not fully configured. Set Daraja credentials and DARAJA_CALLBACK_SECRET before accepting investment payments.' });
-      const [{ data: user, error: userError }, exchange] = await Promise.all([
+      if (!isConfigured()) return res.status(503).json({ error: 'Daraja STK Push is not configured on the server. Check DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_PASSKEY and DARAJA_SHORTCODE in Vercel, then redeploy.' });
+      if (!isInvestmentCallbackConfigured()) return res.status(503).json({ error: 'The investment payment callback is not secured/configured. Set DARAJA_CALLBACK_BASE_URL to this deployed HTTPS site and set a long random DARAJA_CALLBACK_SECRET in Vercel, then redeploy.' });
+      const [{ data: user, error: userError }, exchangeResult] = await Promise.all([
         supabase.from('users').select('id,full_name,email,phone').eq('id', userId).maybeSingle(),
-        getUsdKesRate()
+        getUsdKesRate().then(value => ({ value })).catch(error => ({ error }))
       ]);
+      if (exchangeResult.error) return res.status(503).json({ error: `Cannot calculate the KES payment amount: ${exchangeResult.error.message}` });
+      const exchange = exchangeResult.value;
       if (userError) return res.status(500).json({ error: userError.message });
       if (!user) return res.status(404).json({ error: 'Client account not found.' });
       const phone = normalizePhone(req.body?.phone || '');
@@ -122,6 +125,7 @@ export default async function handler(req, res) {
       const interest = Math.round(amount * rate / 100 * duration / 12 * 100) / 100;
       const maturityAmount = Math.round((amount + interest) * 100) / 100;
       const kesAmount = Math.ceil(amount * exchange.rate);
+      if (!Number.isFinite(kesAmount) || kesAmount < 1) return res.status(503).json({ error: 'The USD/KES exchange rate is invalid. Configure USD_KES_RATE in Vercel.' });
       const { data: reservation, error: reservationError } = await supabase.rpc(
         'create_pending_investment',
         {
@@ -158,7 +162,8 @@ export default async function handler(req, res) {
       }
       if (!stk.ok || !stk.data?.CheckoutRequestID) {
         await supabase.from('investments').update({ payment_status: 'failed', status: 'cancelled' }).eq('id', investment.id);
-        return res.status(502).json({ error: stk.data?.errorMessage || stk.data?.ResponseDescription || 'Safaricom could not start the payment prompt. Please try again.' });
+        console.error('[investment-stk] Daraja rejected STK request:', { status: stk.status, responseCode: stk.data?.ResponseCode, errorCode: stk.data?.errorCode, errorMessage: stk.data?.errorMessage, responseDescription: stk.data?.ResponseDescription });
+        return res.status(502).json({ error: stk.data?.errorMessage || stk.data?.ResponseDescription || `Safaricom did not accept the STK Push request (HTTP ${stk.status || 'unknown'}). Check the Vercel function logs for [investment-stk].` });
       }
 
       const checkoutId = stk.data.CheckoutRequestID;
@@ -194,7 +199,7 @@ export default async function handler(req, res) {
       return res.status(201).json({
         success: true, investment, checkoutRequestId: checkoutId, kesAmount,
         usdAmount: amount, exchangeRate: exchange.rate,
-        message: stk.data.CustomerMessage || 'M-PESA prompt sent. Enter your PIN on your phone to authorize payment.'
+        message: stk.data.CustomerMessage || 'Safaricom accepted the STK Push request. Check your phone and enter your M-PESA PIN to authorize payment.'
       });
     }
 

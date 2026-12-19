@@ -18,8 +18,7 @@ export default function Investment() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
-  const [paymentState, setPaymentState] = useState('idle');
-  const [checkoutRequestId, setCheckoutRequestId] = useState('');
+  const [paymentReference, setPaymentReference] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -82,51 +81,6 @@ export default function Investment() {
     return () => clearInterval(timer);
   }, [data.investments, load]);
 
-  // Verify the exact checkout created by this page through the existing
-  // Daraja status endpoint. A browser timeout is not treated as a failure.
-  useEffect(() => {
-    if (!checkoutRequestId) return undefined;
-    let stopped = false;
-    let timer;
-    let attempts = 0;
-    const check = async () => {
-      if (stopped) return;
-      attempts += 1;
-      try {
-        const response = await fetch('/api/mpesa/stk-status', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ authToken: getToken(), checkoutRequestId })
-        });
-        const result = await response.json().catch(() => ({}));
-        if (stopped) return;
-        if (result.status === 'success') {
-          setPaymentState('success');
-          setMsg(`Payment confirmed${result.receipt ? ` (M-PESA receipt: ${result.receipt})` : ''}. Your investment is now active.`);
-          setCheckoutRequestId('');
-          await load();
-          return;
-        }
-        if (result.status === 'failed' || result.status === 'cancelled') {
-          setPaymentState('failed');
-          setMsg(result.resultDescription || 'M-PESA payment was cancelled or unsuccessful. No completed investment was recorded.');
-          setCheckoutRequestId('');
-          await load();
-          return;
-        }
-      } catch (_) {
-        // Continue checking the same checkout; never create a second prompt.
-      }
-      if (!stopped && attempts < 40) timer = setTimeout(check, 3000);
-      else if (!stopped) {
-        setPaymentState('pending');
-        setMsg('Payment is still awaiting Safaricom confirmation. Do not pay again; this page will show the result when you check your investment history.');
-      }
-    };
-    check();
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [checkoutRequestId, load]);
-
   const preview = useMemo(() => {
     const value = Number(amount);
     if (!Number.isFinite(value) || value < 20 || value > 300) return null;
@@ -147,6 +101,7 @@ export default function Investment() {
   async function createInvestment() {
     const value = Number(amount);
     const normalizedPhone = phone.trim();
+    setPaymentReference('');
     if (!/^(?:\+?254|0)?[71]\d{8}$/.test(normalizedPhone.replace(/[\s\-()]/g, ''))) {
       setMsg('Enter a valid M-Pesa phone number (07XX XXX XXX or 2547XX XXX XXX).');
       return;
@@ -156,30 +111,30 @@ export default function Investment() {
       return;
     }
 
+    const token = getToken();
+    if (!token) { setMsg('Your login session has expired. Please log in again.'); return; }
+
     setBusy(true);
-    setMsg('');
+    setMsg('Contacting Safaricom M-PESA…');
     try {
       const response = await fetch('/api/investments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${getToken()}`
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({ action: 'create', amount: value, phone: normalizedPhone })
       });
       const result = await response.json();
-      if (result.checkoutRequestId && (response.ok || result.paymentMayBePending)) {
-        setCheckoutRequestId(result.checkoutRequestId);
-        setPaymentState('waiting');
-        setMsg(result.message || 'M-PESA prompt sent. Enter your PIN on your phone, then wait for confirmation.');
-        await load();
-      } else {
-        setPaymentState('failed');
-        setMsg(result.error || 'Unable to start the investment payment.');
-        if (response.ok) await load();
-      }
+      if (result.checkoutRequestId) setPaymentReference(result.checkoutRequestId);
+      setMsg(response.ok
+        ? (result.message || 'Safaricom accepted the STK Push request. Check your phone and enter your M-PESA PIN.')
+        : (result.error || 'Unable to start the M-PESA payment.'));
+
+      // Keep the entered phone number visible. Clear it only if the user changes it.
+      if (response.ok) await load();
     } catch (error) {
-      setMsg('Network error. Please try again.');
+      setMsg(`Could not reach the investment payment service: ${error?.message || 'network error'}. Your phone number has been kept; please try again after checking your connection.`);
     } finally {
       setBusy(false);
     }
@@ -265,7 +220,8 @@ export default function Investment() {
 
       <section style={cardStyle}>
         <h2>Invest now</h2>
-        {!data.mpesaConfigured && <p role="alert">M-PESA investment payments are not configured yet. Please contact support.</p>}
+        {!data.mpesaConfigured && <p role="alert" style={{ color: '#9a3412' }}>The server currently reports that Daraja STK Push is not configured. The payment request will return a clear configuration error; ask the administrator to check the Vercel Daraja environment variables.</p>}
+        {data.exchangeRate <= 0 && <p role="alert" style={{ color: '#9a3412' }}>The USD/KES exchange rate is currently unavailable. The server will explain the issue if you submit; configure USD_KES_RATE in Vercel or restore the live rate feed.</p>}
         <label>
           Investment amount (USD)
           <input
@@ -330,7 +286,7 @@ export default function Investment() {
 
         <button
           type="button"
-          disabled={!preview || !preview.kes || !phone.trim() || busy || loading || !data.mpesaConfigured || Boolean(checkoutRequestId) || paymentState === 'pending' || paymentState === 'waiting'}
+          disabled={!preview || !phone.trim() || busy || loading}
           onClick={createInvestment}
           style={{
             padding: '12px 22px',
@@ -338,11 +294,12 @@ export default function Investment() {
             color: '#fff',
             border: 0,
             borderRadius: 8,
-            cursor: !preview || !preview.kes || !phone.trim() || busy || loading || !data.mpesaConfigured || Boolean(checkoutRequestId) || paymentState === 'pending' || paymentState === 'waiting' ? 'not-allowed' : 'pointer'
+            cursor: !preview || !phone.trim() || busy || loading ? 'not-allowed' : 'pointer'
           }}
         >
-          {busy ? 'Sending M-PESA prompt…' : paymentState === 'waiting' || paymentState === 'pending' ? 'Payment awaiting confirmation…' : 'Continue Payment with M-PESA / Invest'}
+          {busy ? 'Sending M-PESA prompt…' : 'Confirm Investment and Pay with M-Pesa'}
         </button>
+        {paymentReference && <p role="status">Payment reference: <code>{paymentReference}</code></p>}
         <p style={{ fontSize: 13, color: '#666' }}>
           New investments remain pending until payment is independently verified.
           After you confirm, an M-PESA STK Push is sent to the phone number you entered. Enter your M-Pesa PIN on your phone. Your investment activates only after Safaricom&apos;s successful callback is verified.
@@ -451,8 +408,7 @@ export default function Investment() {
       {msg && (
         <p role="status" style={{
           padding: 12,
-          background: paymentState === 'failed' ? '#fef2f2' : '#eef7f0',
-          color: paymentState === 'failed' ? '#991b1b' : '#166534',
+          background: '#eef7f0',
           borderRadius: 8
         }}>
           {msg}
