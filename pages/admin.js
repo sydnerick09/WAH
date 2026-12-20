@@ -2172,9 +2172,6 @@ export default function AdminPanel() {
           <p style={{ color: '#64748B', fontSize: 13, marginTop: 2 }}>Admin, Full Database Manager</p>
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Link href="/admin-investments" style={{ ...styles.btn, textDecoration: 'none', padding: '8px 18px', fontSize: 13, width: 'auto' }}>
-            Investment management
-          </Link>
           <button style={{ ...styles.btn, padding: '8px 18px', fontSize: 13, width: 'auto' }} onClick={refresh}>
             Refresh
           </button>
