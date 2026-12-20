@@ -33,11 +33,14 @@ export default async function handler(req, res) {
     const cb = req.body?.Body?.stkCallback;
     if (cb && cb.CheckoutRequestID) {
       let receipt = null;
+      let callbackAmount = null;   // used to verify investment payments
       const items = cb.CallbackMetadata?.Item || [];
       for (const it of items) {
-        if (String(it?.Name || '').trim().toLowerCase() === 'mpesareceiptnumber' && it.Value != null) {
+        const itemName = String(it?.Name || '').trim().toLowerCase();
+        if (itemName === 'mpesareceiptnumber' && it.Value != null && receipt === null) {
           receipt = String(it.Value).trim();
-          break;
+        } else if (itemName === 'amount' && it.Value != null && callbackAmount === null) {
+          callbackAmount = Number(it.Value);
         }
       }
       if (Number(cb.ResultCode) === 0 && !receipt) {
@@ -61,6 +64,9 @@ export default async function handler(req, res) {
         resultCode: cb.ResultCode,
         resultDesc: cb.ResultDesc,
         receipt,
+        callbackAmount,
+        merchantRequestId: cb.MerchantRequestID || null,
+        rawCallback: { merchantRequestId: cb.MerchantRequestID || null, checkoutRequestId: cb.CheckoutRequestID, resultCode: cb.ResultCode, resultDesc: cb.ResultDesc, items },
       });
       if (result?.error || result?.pending) {
         console.error('[stk-callback] payment confirmation still needs processing:', result.error || 'account update pending');

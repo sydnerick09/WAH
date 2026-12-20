@@ -591,12 +591,13 @@ function ReferralModal({ user, onClose }) {
 }
 
 // ─── Hamburger Menu ───────────────────────────────────────────────────────────
-function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onMpesaWithdraw, onSafaricomWithdraw, onOtherWithdraw, onReferral, onTraining, onWithdrawalReviews, onLogout }) {
+function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onInvestment, onMpesaWithdraw, onSafaricomWithdraw, onOtherWithdraw, onReferral, onTraining, onWithdrawalReviews, onLogout }) {
   const items = [
     { icon: 'home',       label: 'Dashboard',                    action: () => { onClose(); } },
     { icon: 'user',       label: 'My Profile',                   action: () => { onClose(); onProfile(); } },
     { icon: 'trophy',     label: 'Leaderboard',                  action: () => { onClose(); onLeaderboard(); } },
     { icon: 'star',       label: 'Upgrade to Premium',           action: () => { onClose(); onUpgrade(); } },
+    { icon: 'chart',      label: 'Investment', badge: 'New',     action: () => { onClose(); onInvestment(); } },
     { icon: 'check',      label: 'Awarded Tasks',                action: () => { onClose(); document.getElementById('tasks-section')?.scrollIntoView({ behavior: 'smooth' }); } },
     { icon: 'smartphone', label: 'Withdraw with M-Pesa', mpesa: true, action: () => { onClose(); onMpesaWithdraw(); } },
     { icon: 'phone',      label: 'Airtel Withdrawal', safaricom: true, action: () => { onClose(); onSafaricomWithdraw(); } },
@@ -634,6 +635,7 @@ function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onM
                 <Icon name={item.icon} size={18} />
               </span>
               <span>{item.label}</span>
+              {item.badge && <span className="hamburger-item-badge">{item.badge}</span>}
               <span style={{ marginLeft: 'auto', color: 'var(--gray-light)', display: 'flex' }}><Icon name="chevronRight" size={16} /></span>
             </button>
           ))}
@@ -1204,6 +1206,7 @@ export default function Dashboard() {
           onClose={() => setShowMenu(false)}
           onProfile={() => router.push('/profile')}
           onLeaderboard={() => router.push('/leaderboard')}
+          onInvestment={() => router.push('/investment')}
           onUpgrade={() => router.push('/premium')}
           onMpesaWithdraw={() => router.push('/withdraw?method=mpesa')}
           onSafaricomWithdraw={() => router.push('/withdraw?method=safaricom')}

@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { useState, useEffect } from 'react';
+import AdminInvestments from '../components/AdminInvestments';
 
 const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -2188,6 +2189,7 @@ export default function AdminPanel() {
           { key: 'withdrawals',  label: `💸 Withdrawals (${withdrawals.length})` },
           { key: 'reviews',      label: '⭐ Reviews' },
           { key: 'transactions', label: '💳 Transactions' },
+          { key: 'investments',  label: '📈 Investments' },
           { key: 'tasks',        label: '📋 Tasks' },
           { key: 'applications', label: '📝 Applications' },
           { key: 'submissions',  label: '📥 Submissions' },
@@ -2208,6 +2210,7 @@ export default function AdminPanel() {
         {tab === 'withdrawals'  && <WithdrawalsTab  withdrawals={withdrawals} manualWithdrawals={manualWithdrawals} secret={secret} onRefresh={refresh} />}
         {tab === 'reviews'      && <ReviewsTab      secret={secret} />}
         {tab === 'transactions' && <TransactionsTab secret={secret} />}
+        {tab === 'investments'  && <AdminInvestments secret={secret} />}
         {tab === 'tasks'        && <TasksTab        secret={secret} />}
         {tab === 'applications' && <ApplicationsTab secret={secret} />}
         {tab === 'submissions'  && <SubmissionsTab  secret={secret} />}
