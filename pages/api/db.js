@@ -1777,7 +1777,7 @@ export default async function handler(req, res) {
               const needsPremium = isNewApproval && !hasActivePremium && nonExemptEarnings > 0;
               const baseUrl = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
               const premiumText = needsPremium
-                ? `\n\nYour withdrawal request has been approved by our administration team. To proceed with receiving your funds, please upgrade to Gweno Hub Premium if you have not already done so. Sign in to your account and open the Premium Upgrade section: ${baseUrl}/premium\n\nPlease note that approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.`
+                ? `\n\nYour withdrawal request has been approved by our withdrawal team. To proceed with receiving your funds, please upgrade to Gweno Hub Premium within 24 hours of your withdrawal time to avoid decline if you have not already done so. Sign in to your account and open the Premium Upgrade section: ${baseUrl}/premium\n\nPlease note that approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.`
                 : '';
               const premiumHtml = needsPremium
                 ? `<p>Your withdrawal request has been approved by our administration team. To proceed with receiving your funds, please upgrade to <strong>Gweno Hub Premium</strong> if you have not already done so. Sign in and open the <a href=\"${baseUrl}/premium\">Premium Upgrade section</a>.</p><p>Approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.</p>`
@@ -2881,7 +2881,7 @@ Gweno Hub Team` });
 
       case 'updateAvatar': {
         const userId = clean(p.userId, 64);
-        const avatar = String(p.avatar ?? '');
+        t avatar = String(p.avatar ?? '');
         if (!nonEmpty(userId)) return res.json({ success: false, error: 'Missing user.' });
         // Accept only image data URLs, and cap the stored size (~3MB of base64).
         if (avatar && !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(avatar)) {
