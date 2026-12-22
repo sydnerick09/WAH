@@ -8,8 +8,11 @@ import { issueToken, verifyToken, issueResetToken, verifyResetToken, peekUid } f
 import { computeXp, levelInfo } from '../../lib/gamification';
 import { sendResetEmail } from '../../lib/resetEmail';
 import { createEmailTransport } from '../../lib/emailTransport';
-import { b2cPayment, isB2CConfigured, normalizePhone, isValidMsisdn } from '../../lib/daraja';
 import { getWithdrawalFee, isSupportedWithdrawalMethod } from '../../lib/withdrawalFees';
+import { FEES } from '../../lib/fees';
+import { findActiveWithdrawal, ACTIVE_WITHDRAWAL_MESSAGE, sendWithdrawalEmails } from '../../lib/withdrawalAuto';
+import { completeStk } from '../../lib/mpesaStore';
+import { sendSubscriptionEmail } from '../../lib/subscriptionEmail';
 
 function getAdmin() {
   return createClient(
@@ -20,9 +23,46 @@ function getAdmin() {
 }
 
 const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
-const AGENT_WITHDRAWAL_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
+const PREMIUM_FEE = Number(FEES.premiumSubscriptionKes || 0);
 const AGENT_REWARD_MILESTONE = 10;
 const AGENT_REWARD_KES = 25000;
+const AGENT_CLIENT_COMMISSION_KES = 434;
+
+async function awardClientReferral(db, referredUser) {
+  const referrerId = referredUser?.referred_by;
+  if (!referrerId || String(referrerId) === String(referredUser.id)) return null;
+  const { data: referrer, error: lookupError } = await db.from('users')
+    .select('id,full_name,email,balance,referral_count,task_submissions').eq('id', referrerId).maybeSingle();
+  if (lookupError) throw lookupError;
+  if (!referrer || referrer.task_submissions?._agent?.status === 'active') return null;
+
+  const refSubs = { ...(referrer.task_submissions || {}) };
+  const rewarded = { ...(refSubs._clientReferralRewards || {}) };
+  const referredId = String(referredUser.id);
+  if (rewarded[referredId]) return { alreadyRewarded: true, referrer };
+
+  rewarded[referredId] = { amount: 70, at: Date.now() };
+  refSubs._clientReferralRewards = rewarded;
+  const { data: updatedReferrer, error: rewardError } = await db.from('users').update({
+    balance: Number(referrer.balance || 0) + 70,
+    referral_count: Number(referrer.referral_count || 0) + 1,
+    task_submissions: refSubs,
+  }).eq('id', referrer.id).select('id,full_name,email,balance,referral_count').single();
+  if (rewardError) throw rewardError;
+
+  if (updatedReferrer?.email) {
+    try {
+      const mailer = createEmailTransport('transactional');
+      await mailer.sendMail({
+        to: updatedReferrer.email,
+        subject: 'You earned KES 70 from a successful GWENO referral',
+        text: `Hello ${updatedReferrer.full_name || 'Client'},\n\nYour referral has successfully activated their GWENO account. KES 70 has been credited to your main earnings balance.\n\nReferral: ${referredUser.full_name || 'New client'}\nReward: KES 70\nYour updated balance: KES ${Number(updatedReferrer.balance || 0).toLocaleString('en-KE')}\n\nThank you for growing GWENO.\nGWENO Team`,
+      });
+      try { mailer.close(); } catch (_) {}
+    } catch (mailError) { console.error('[client-referral-reward-email]', mailError?.message || mailError); }
+  }
+  return { referrer: updatedReferrer };
+}
 
 function applyAgentMilestoneRewards(agent, qualifiedCount) {
   const count = Math.max(0, Math.floor(Number(qualifiedCount) || 0));
@@ -194,16 +234,25 @@ function parseAgentCommission(row) {
 function normWd(row) {
   if (!row) return null;
   const agentCommission = parseAgentCommission(row);
-  const bank = parseBankWithdrawal(row) || agentCommission;
+  const parsedBank = parseBankWithdrawal(row);
+  // Agent withdrawal details are stored in the metadata marker. Do not treat
+  // every agent request as a bank transfer: M-Pesa agent requests use the same
+  // marker but carry a phone number and National ID instead.
+  const agentBank = agentCommission?.method === 'bank' ? agentCommission : null;
+  const bank = parsedBank || agentBank;
   const country = bank?.country || row.country || '';
+  const isAgentCommission = Boolean(agentCommission);
+  const isAgentMpesa = isAgentCommission && agentCommission.method === 'mpesa';
   return {
     id:          row.id,
     userId:      row.user_id,
     fullName:    row.full_name,
-    phone:       agentCommission?.method === 'mpesa' ? String(agentCommission.phone || '') : maskWithdrawalPhone(row.phone, country),
-    rawPhone:    agentCommission?.method === 'mpesa' ? String(agentCommission.phone || '') : (row.phone || ''),
-    idNumber:    agentCommission?.method === 'mpesa' ? String(agentCommission.nationalId || '') : (bank || String(row.id_number || '').startsWith('__AGENT_COMMISSION__') ? '' : row.id_number),
-    isAgentCommission: String(row.id_number || '').startsWith('__AGENT_COMMISSION__'),
+    // The admin panel needs the complete destination number to verify and pay
+    // agent M-Pesa requests. Ordinary client withdrawal numbers remain masked.
+    phone:       isAgentMpesa ? (agentCommission.phone || row.phone || '') : maskWithdrawalPhone(row.phone, country),
+    rawPhone:    row.phone || '',
+    idNumber:    isAgentMpesa ? (agentCommission.nationalId || '') : (bank || isAgentCommission ? '' : row.id_number),
+    isAgentCommission,
     agentCountry: agentCommission?.country || '',
     amount:      Number(row.amount || 0),
     status:      row.status      ?? 'pending',
@@ -211,10 +260,12 @@ function normWd(row) {
     deadline:    row.deadline,
     requestedAt: row.requested_at,
     updatedAt:   row.updated_at  ?? null,
-    withdrawalMethod: agentCommission ? (agentCommission.method === 'mpesa' ? 'safaricom' : 'bank') : (bank ? 'bank' : (row.withdrawal_method || 'mpesa')),
+    withdrawalMethod: isAgentMpesa ? 'safaricom' : (bank ? 'bank' : (row.withdrawal_method || 'mpesa')),
     bankName: bank?.bankName || '',
     accountName: bank?.accountName || '',
     accountNumber: bank ? String(bank.accountNumber || '') : '',
+    branch: bank?.branch || '',
+    swift: bank?.swift || '',
     country,
   };
 }
@@ -496,10 +547,8 @@ export default async function handler(req, res) {
         if (error) return res.json({ success: false, message: error.message });
 
         if (referredBy && referredBy !== id) {
-          const { data: ref } = await db.from('users').select('balance,task_submissions').eq('id', referredBy).maybeSingle();
-          if (ref && ref.task_submissions?._agent?.status !== 'active') {
-            await db.from('users').update({ balance: (ref.balance || 0) + 70 }).eq('id', referredBy);
-          }
+          // Ordinary client referral rewards are issued only after the referred
+          // client completes the KES 50 activation flow. Active-agent notices remain separate.
           // Registration email goes only to the direct referrer when that referrer is an active agent.
           // Ancestor agents receive commission emails only after a qualifying withdrawal approval.
           try {
@@ -609,18 +658,9 @@ export default async function handler(req, res) {
           const configuredBase = process.env.PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_BASE_URL;
           const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
           const requestProto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
-          const base = String(
-  configuredBase ||
-  (requestHost ? `${requestProto}://${requestHost}` : 'https://gweno.business')
-).replace(/\/$/, '');
-
-const resetUrl = `${base}/reset-password?token=${encodeURIComponent(token)}`;
-
-const delivery = await sendResetEmail({
-  userEmail: u.email,
-  userName: u.full_name,
-  resetUrl
-});
+          const base = String(configuredBase || (requestHost ? `${requestProto}://${requestHost}` : 'https://gweno.business')).replace(/\/$/, '');
+          const resetUrl = `${base}/reset-password?token=${encodeURIComponent(token)}`;
+          const delivery = await sendResetEmail({ userEmail: u.email, userName: u.full_name, resetUrl });
           if (!delivery?.success) {
             console.error('[password-reset] email delivery failed:', delivery?.message || 'Unknown mail error');
             // The message is generic and does not reveal whether the account exists.
@@ -672,11 +712,9 @@ const delivery = await sendResetEmail({
 
         try { if (updated?.email) await createEmailTransport('subscription').sendMail({ to: updated.email, subject: 'Your Gweno Hub account is activated', text: `Hello ${updated.full_name || 'Client'},\n\nYour Gweno Hub account has been activated successfully. Your activation fee of KSh 50 has been applied. You can now sign in and continue to your dashboard.\n\nDashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/dashboard\n\nGweno Hub Team` }); } catch (e) { console.error('[activation-confirmation-email]', e?.message || e); }
 
-        if (u.referred_by && u.referred_by !== userId) {
-          const { data: ref } = await db.from('users').select('balance,referral_count,task_submissions').eq('id', u.referred_by).maybeSingle();
-          if (ref && ref.task_submissions?._agent?.status !== 'active') {
-            await db.from('users').update({ balance: (ref.balance || 0) + 132, referral_count: (ref.referral_count || 0) + 1 }).eq('id', u.referred_by);
-          }
+        if (updated && u.referred_by && u.referred_by !== userId) {
+          try { await awardClientReferral(db, { ...u, id: userId }); }
+          catch (referralError) { console.error('[activateUser-referral]', referralError?.message || referralError); }
         }
 
         return res.json({ data: norm(updated) });
@@ -731,14 +769,17 @@ const delivery = await sendResetEmail({
 
         const subs     = { ...(u.task_submissions || {}) };
         const pbal     = Number(subs._pbal || 0);
-        if (pbal < 300) return res.json({ data: null, error: 'You need at least KES 300 in your Premium balance to subscribe.' });
-        const consumed = 300;
+        if (pbal < PREMIUM_FEE) return res.json({ data: null, error: `You need at least KES ${PREMIUM_FEE} in your Premium balance to subscribe.` });
+        const consumed = PREMIUM_FEE;
         subs._pbal     = pbal - consumed;
-        const { data: updated } = await db.from('users').update({
+        const { data: updated, error: updateError } = await db.from('users').update({
           premium:          true,
           premium_paid_at:  Date.now(),
           task_submissions: subs,
         }).eq('id', userId).select().single();
+        if (updateError) return res.json({ data: null, error: updateError.message });
+        try { if (updated?.email) await createEmailTransport('transactional').sendMail({ to: updated.email, subject: 'Your Gweno Hub Premium Is Active', text: `Hello ${updated.full_name || 'Client'},\n\nYour Premium subscription is now active. KES ${PREMIUM_FEE} has been applied from your Premium balance.\n\nDashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/dashboard\n\nGWENO Hub Team` }); }
+        catch (mailErr) { console.error('[premium-balance-email]', mailErr?.message || mailErr); }
         return res.json({ data: norm(updated) });
       }
 
@@ -762,15 +803,9 @@ const delivery = await sendResetEmail({
 
         try { if (updated?.email) await createEmailTransport('subscription').sendMail({ to: updated.email, subject: 'Your Gweno Hub account is activated', text: `Hello ${updated.full_name || 'Client'},\n\nYour Gweno Hub account has been activated successfully. Your activation fee of KSh 50 has been deducted from your balance. You can now sign in and continue to your dashboard.\n\nDashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/dashboard\n\nGweno Hub Team` }); } catch (e) { console.error('[activation-confirmation-email]', e?.message || e); }
 
-        if (u.referred_by && u.referred_by !== userId) {
-          const { data: ref } = await db.from('users')
-            .select('balance,referral_count').eq('id', u.referred_by).maybeSingle();
-          if (ref) {
-            await db.from('users').update({
-              balance:        (ref.balance || 0) + 132,
-              referral_count: (ref.referral_count || 0) + 1,
-            }).eq('id', u.referred_by);
-          }
+        if (updated && u.referred_by && u.referred_by !== userId) {
+          try { await awardClientReferral(db, { ...u, id: userId }); }
+          catch (referralError) { console.error('[activateWithBalance-referral]', referralError?.message || referralError); }
         }
         return res.json({ data: norm(updated) });
       }
@@ -779,9 +814,12 @@ const delivery = await sendResetEmail({
         const { count: approvedWithdrawalCount, error: withdrawalCheckError } = await db.from('withdrawal_requests')
           .select('id', { count: 'exact', head: true }).eq('user_id', p.userId).eq('status', 'approved');
         if (withdrawalCheckError || Number(approvedWithdrawalCount || 0) < 1) return res.json({ data: null, error: 'You can subscribe to Premium only after the admin approves your withdrawal.' });
-        const { data } = await db.from('users').update({
+        const { data, error } = await db.from('users').update({
           premium: true, premium_paid_at: Date.now(),
         }).eq('id', p.userId).select().single();
+        if (error) return res.json({ data: null, error: error.message });
+        try { if (data?.email) await createEmailTransport('transactional').sendMail({ to: data.email, subject: 'Your Gweno Hub Premium Is Active', text: `Hello ${data.full_name || 'Client'},\n\nYour Premium subscription is now active.\n\nDashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/dashboard\n\nGWENO Hub Team` }); }
+        catch (mailErr) { console.error('[premium-upgrade-email]', mailErr?.message || mailErr); }
         return res.json({ data: norm(data) });
       }
 
@@ -826,12 +864,60 @@ const delivery = await sendResetEmail({
       }
 
       case 'checkPremiumEligibility': {
+        // The Premium page sends authToken. Resolve the account securely from
+        // that token and continue to recognise a previously approved withdrawal
+        // after the admin marks it paid.
+        const premiumUid = verifyToken(p.authToken);
+        if (!premiumUid) return res.status(401).json({ success: false, eligible: false, error: 'Please log in again.' });
         const { count, error } = await db.from('withdrawal_requests').select('id', { count: 'exact', head: true })
-          .eq('user_id', p.userId).eq('status', 'approved');
+          .eq('user_id', premiumUid).in('status', ['approved', 'paid', 'successful', 'success']);
         if (error) return res.json({ success: false, eligible: false, error: 'Could not verify withdrawal approval yet.' });
         return res.json({ success: true, eligible: Number(count || 0) > 0, approvedWithdrawals: Number(count || 0) });
       }
 
+      case 'getWithdrawalFeeQuote': {
+        const uid = verifyToken(p.authToken);
+        if (!uid) return res.status(403).json({ success: false, error: 'Unauthorized' });
+        const method = String(p.method || 'mpesa').toLowerCase();
+        if (!['mpesa', 'airtel'].includes(method)) return res.json({ success: false, error: 'Unsupported withdrawal method.' });
+        const { data: account, error: accountError } = await db.from('users').select('balance,task_submissions').eq('id', uid).maybeSingle();
+        if (accountError || !account) return res.json({ success: false, error: accountError?.message || 'Account not found.' });
+        const balance = Math.max(0, Number(account.balance || 0));
+        const credits = Array.isArray(account.task_submissions?._unwithdrawnCredits) ? account.task_submissions._unwithdrawnCredits : [];
+        const exemptBalance = Math.min(balance, credits.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum, x) => sum + Math.max(0, Number(x.amount || 0)), 0));
+        const chargeableBalance = Math.max(0, balance - exemptBalance);
+        const fee = chargeableBalance > 0 ? getWithdrawalFee(chargeableBalance, method) : 0;
+        return res.json({ success: true, balance, exemptBalance, chargeableBalance, fee: fee == null ? null : fee, fullyExempt: chargeableBalance <= 0 });
+      }
+
+      case 'getAvailableVerifiedWithdrawalFee': {
+        const uid = verifyToken(p.authToken);
+        if (!uid) return res.status(403).json({ success: false, error: 'Unauthorized' });
+        if (await findActiveWithdrawal(db, uid)) return res.json({ success: false, error: ACTIVE_WITHDRAWAL_MESSAGE });
+        const expectedFee = Number(p.expectedFee);
+        let darajaQuery = db.from('mpesa_transactions').select('id,checkout_request_id,amount,purpose,status,verify_status,result_code,result_desc,mpesa_receipt,withdrawal_id,created_at')
+          .eq('user_id', uid).eq('purpose', 'withdrawal_fee').eq('status', 'success').is('withdrawal_id', null)
+          .order('created_at', { ascending: false }).limit(20);
+        if (Number.isFinite(expectedFee) && expectedFee > 0) darajaQuery = darajaQuery.eq('amount', Math.round(expectedFee));
+        const { data: darajaFees, error: darajaError } = await darajaQuery;
+        if (darajaError) return res.json({ success: false, error: darajaError.message });
+        // A confirmed Daraja success (ResultCode 0) does not need a separate
+        // admin verification marker. Restrict reuse to the exact fee amount.
+        const darajaFee = (darajaFees || [])[0];   // already filtered: status success, unused, this user
+        const { data: tillFees, error: tillError } = await db.from('payment_events').select('id,amount,type,status,verify_status,created_at')
+          .eq('user_id', uid).eq('type', 'withdrawal_fee').eq('status', 'success').eq('verify_status', 'verified')
+          .order('created_at', { ascending: false }).limit(10);
+        if (tillError) return res.json({ success: false, error: tillError.message });
+        const tillFee = (tillFees || []).find(row => row.verify_status === 'verified');
+        const fee = darajaFee
+          ? { checkoutRequestId: darajaFee.checkout_request_id, amount: Number(darajaFee.amount || 0), manuallyVerified: String(darajaFee.result_desc || '').startsWith('Manually verified by admin') }
+          : tillFee ? { checkoutRequestId: `e${tillFee.id}`, amount: Number(tillFee.amount || 0), manuallyVerified: true } : null;
+        return res.json({ success: true, fee });
+      }
+
+      // Admin can manually verify an already-received payment. Daraja transactions
+      // go through the same idempotent success handler as a normal callback.
+      // Unverify changes only the verification marker; it never reverses payment effects.
       case 'checkWithdrawalEligibility': {
         const { data: account } = await db.from('users').select('completed_tasks').eq('id', p.userId).maybeSingle();
         const completed = Number(account?.completed_tasks || 0) > 0;
@@ -840,7 +926,7 @@ const delivery = await sendResetEmail({
 
       case 'createWithdrawal': {
         const userId   = clean(p.userId, 64);
-        const { data: earningAccount } = await db.from('users').select('completed_tasks,balance').eq('id', userId).maybeSingle();
+        const { data: earningAccount } = await db.from('users').select('completed_tasks,balance,task_submissions').eq('id', userId).maybeSingle();
         if (Number(earningAccount?.completed_tasks || 0) < 1) {
           return res.json({ data: null, error: 'You must have at least one task approved and credited to your balance before you can withdraw. Please apply for an available task first.' });
         }   // from the verified session token
@@ -848,7 +934,9 @@ const delivery = await sendResetEmail({
         const fullName = clean(p.fullName, 80);
         const phone    = clean(p.phone, 20);
         const idNumber = clean(p.idNumber, 120); // international packs bank details here
-        const amount   = Number(p.amount);
+        // Mobile withdrawals always use the entire current available balance; client-supplied amounts are ignored.
+        const amount   = ['mpesa', 'safaricom', 'airtel'].includes(clean(p.method, 20) || 'mpesa')
+          ? Number(earningAccount?.balance || 0) : Number(p.amount);
         const feeRef   = clean(p.feeRef, 64);    // STK CheckoutRequestID of the paid fee
         // Reject malformed withdrawal requests server-side.
         if (!nonEmpty(userId))          return res.json({ data: null, error: 'Missing user.' });
@@ -856,32 +944,81 @@ const delivery = await sendResetEmail({
         if (!['mpesa', 'safaricom', 'airtel'].includes(method)) return res.json({ data: null, error: 'Unsupported withdrawal method.' });
         if (['mpesa', 'safaricom', 'airtel'].includes(method) && !isPhone(phone)) return res.json({ data: null, error: 'A valid phone number is required.' });
         if (!isPositiveNumber(amount))  return res.json({ data: null, error: 'A valid amount is required.' });
-        if (['mpesa', 'safaricom', 'airtel'].includes(method) && (!Number.isInteger(amount) || amount < 100 || amount > 40000 || amount > Number(earningAccount?.balance || 0))) {
-          return res.json({ data: null, error: 'Choose a mobile withdrawal amount from KES 100 up to your available balance, with a maximum of KES 40,000.' });
+        if (['mpesa', 'safaricom', 'airtel'].includes(method) && (!Number.isInteger(amount) || amount < 1 || amount > 40000)) {
+          return res.json({ data: null, error: 'Your full available mobile-withdrawal balance must be between KES 1 and KES 40,000.' });
         }
 
         // ── Enforce a real, verified, single-use Daraja withdrawal-fee payment ──
         // The fee must have been paid via M-Pesa STK (recorded server-side by the
         // Daraja callback in mpesa_transactions), belong to THIS user, and not
         // already be linked to another withdrawal. Cannot be bypassed by the client.
+        const creditsForFee = Array.isArray(earningAccount?.task_submissions?._unwithdrawnCredits) ? earningAccount.task_submissions._unwithdrawnCredits : [];
+        const exemptForFee = Math.min(amount, creditsForFee.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum, x) => sum + Math.max(0, Number(x.amount || 0)), 0));
+        const chargeableForFee = Math.max(0, amount - exemptForFee);
+        const expectedMobileFee = isSupportedWithdrawalMethod(method) && chargeableForFee > 0 ? getWithdrawalFee(chargeableForFee, method) : 0;
+        if (!nonEmpty(feeRef) && expectedMobileFee === 0) {
+          if (await findActiveWithdrawal(db, userId)) return res.json({ data:null, error:ACTIVE_WITHDRAWAL_MESSAGE });
+          // Earnings from the designated general-knowledge tasks are exempt.
+          const deadline = Date.now() + 2 * 60 * 60 * 1000;
+          const { data: exemptWd, error: exemptErr } = await db.from('withdrawal_requests').insert({ user_id:userId, full_name:fullName, phone, id_number:idNumber, amount, status:'pending', withdrawal_method:method, deadline, requested_at:new Date().toISOString() }).select().single();
+          if (exemptErr) return res.json({ data:null, error:exemptErr.message });
+          await logAction(db, { action:'withdrawal_fee_exempt', entity:'withdrawal', entityId:exemptWd.id, detail:`method:${method} amount:${amount} exempt:${exemptForFee}` });
+          try { const { data: account } = await db.from('users').select('email,full_name').eq('id',userId).maybeSingle(); await sendWithdrawalEmails(db,{withdrawalId:exemptWd.id,fullName,accountName:account?.full_name,email:account?.email,amount,method,phone,feeAmount:0,receipt:'',checkoutRequestId:''}); } catch(mailErr) { console.error('[withdrawal-email]',mailErr?.message||mailErr); }
+          return res.json({ data:normWd(exemptWd) });
+        }
         if (!nonEmpty(feeRef)) {
           await logAction(db, { action: 'withdrawal_fee_missing', entity: 'withdrawal', entityId: userId, detail: `method:${method} — no fee reference` });
           return res.json({ data: null, error: 'A verified withdrawal-fee payment is required before submitting.' });
         }
-        const { data: fee } = await db.from('mpesa_transactions')
-          .select('*').eq('checkout_request_id', feeRef).maybeSingle();
-        const expectedMobileFee = isSupportedWithdrawalMethod(method) ? getWithdrawalFee(amount, method) : null;
-        const feeOk = fee
-          && fee.status === 'success'
-          && fee.purpose === 'withdrawal_fee'
-          && String(fee.user_id) === String(userId)
-          && !fee.withdrawal_id
+        let fee = null;
+        let feeSource = 'daraja';
+        if (feeRef.startsWith('e')) {
+          feeSource = 'event';
+          const { data: eventFee } = await db.from('payment_events').select('*').eq('id', feeRef.slice(1)).maybeSingle();
+          if (eventFee) fee = { ...eventFee, purpose: eventFee.type, user_id: eventFee.user_id, withdrawal_id: eventFee.verify_status === 'consumed' ? 'consumed' : null, status: eventFee.status, amount: eventFee.amount };
+        } else {
+          const { data: darajaFee } = await db.from('mpesa_transactions').select('*').eq('checkout_request_id', feeRef).maybeSingle();
+          fee = darajaFee;
+        }
+        // The server may already have created this withdrawal automatically when the
+        // fee was confirmed. Return it instead of failing with "fee already used".
+        if (feeSource === 'daraja' && fee && String(fee.user_id) === String(userId) && fee.purpose === 'withdrawal_fee') {
+          let linkedId = fee.withdrawal_id;
+          for (let i = 0; linkedId === 'creating' && i < 5; i += 1) {
+            await new Promise(r => setTimeout(r, 700));
+            const { data: again } = await db.from('mpesa_transactions').select('withdrawal_id').eq('id', fee.id).maybeSingle();
+            linkedId = again?.withdrawal_id;
+          }
+          if (linkedId && linkedId !== 'creating') {
+            const { data: existingWd } = await db.from('withdrawal_requests').select('*').eq('id', linkedId).eq('user_id', userId).maybeSingle();
+            if (existingWd) return res.json({ data: normWd(existingWd) });
+          }
+        }
+        // One withdrawal at a time: wait for the admin to approve the current one.
+        if (await findActiveWithdrawal(db, userId)) {
+          return res.json({ data: null, error: ACTIVE_WITHDRAWAL_MESSAGE });
+        }
+        // Reuse expectedMobileFee calculated above for the same full-balance fee check.
+        // Daraja's successful STK result is the verification; no admin click is
+        // required. The manual Till/event ledger still requires admin verification.
+        const feeVerified = feeSource === 'event'
+          ? fee?.verify_status === 'verified'
+          : fee?.status === 'success';   // same rule as the earlier version: a paid (success) fee is enough
+        const feeOk = fee && fee.status === 'success' && fee.purpose === 'withdrawal_fee'
+          && String(fee.user_id) === String(userId) && !fee.withdrawal_id && feeVerified
           && (!isSupportedWithdrawalMethod(method) || (expectedMobileFee !== null && Number(fee.amount) === expectedMobileFee));
         if (!feeOk) {
-          const reason = !fee ? 'not-found' : fee.status !== 'success' ? 'not-paid'
-            : fee.withdrawal_id ? 'already-used' : String(fee.user_id) !== String(userId) ? 'wrong-user' : 'invalid';
-          await logAction(db, { action: 'withdrawal_fee_verify_failed', entity: 'withdrawal', entityId: userId, detail: `method:${method} fee:${feeRef} reason:${reason}` });
-          return res.json({ data: null, error: 'Your withdrawal-fee payment could not be verified. Please pay the fee and try again.' });
+          const reason = !fee ? 'not-found'
+            : fee.status !== 'success' ? `not-paid:${fee.status || 'unknown'}`
+            : fee.purpose !== 'withdrawal_fee' ? `wrong-purpose:${fee.purpose || 'empty'}`
+            : fee.withdrawal_id ? 'already-used'
+            : String(fee.user_id) !== String(userId) ? 'wrong-user'
+            : (isSupportedWithdrawalMethod(method) && expectedMobileFee !== null && Number(fee.amount) !== expectedMobileFee)
+              ? `amount-mismatch:expected-${expectedMobileFee}-actual-${Number(fee.amount)}`
+            : !feeVerified ? 'payment-not-confirmed-by-provider'
+            : 'invalid';
+          await logAction(db, { action: 'withdrawal_fee_verify_failed', entity: 'withdrawal', entityId: userId, detail: `method:${method} fee:${feeRef} reason:${reason} status:${fee?.status || 'missing'} purpose:${fee?.purpose || 'missing'} user:${fee?.user_id || 'missing'} amount:${fee?.amount ?? 'missing'} expected:${expectedMobileFee ?? 'n/a'} receipt:${fee?.mpesa_receipt || 'missing'}` });
+          return res.json({ data: null, error: 'Your withdrawal-fee payment could not be verified. Please do not pay again. Refresh the page or contact support with your M-Pesa receipt.' });
         }
 
         const deadline = Date.now() + 2 * 60 * 60 * 1000;
@@ -898,40 +1035,22 @@ const delivery = await sendResetEmail({
         }).select().single();
         if (error) return res.json({ data: null, error: error.message });
 
-        // Consume the fee payment (link it to this withdrawal → non-reusable).
-        await db.from('mpesa_transactions').update({ withdrawal_id: String(data.id) }).eq('id', fee.id);
+        // Consume the fee payment so one verified fee cannot fund multiple withdrawals.
+        if (feeSource === 'event') {
+          await db.from('payment_events').update({ verify_status: 'consumed', updated_at: new Date().toISOString() }).eq('id', fee.id);
+        } else {
+          await db.from('mpesa_transactions').update({ withdrawal_id: String(data.id) }).eq('id', fee.id);
+        }
         await logAction(db, { action: 'withdrawal_fee_verified', entity: 'withdrawal', entityId: data.id,
-          detail: `method:${method} user:${userId} fee_tx:${feeRef} receipt:${fee.mpesa_receipt || '—'} amount:KES ${fee.amount}` });
+          detail: `method:${method} user:${userId} fee_tx:${feeRef} receipt:${fee.mpesa_receipt || fee.reference || '—'} amount:KES ${fee.amount}` });
 
-        // Best-effort email notifications: never roll back a valid withdrawal if email fails.
+        // Admin + client emails (shared helper; failures are written to the Audit log).
         try {
           const { data: account } = await db.from('users').select('email,full_name').eq('id', userId).maybeSingle();
-          const transporter = createEmailTransport('withdrawal');
-          const adminTo = process.env.NOTIFY_EMAIL || process.env.ADMIN_EMAIL || process.env.SMTP_REPLY_TO_EMAIL || 'businesshub.comke@gmail.com';
-          const subject = `Withdrawal request received — ${fullName}`;
-          const details = `Withdrawal ID: ${data.id}\nName: ${fullName}\nEmail: ${account?.email || 'Not available'}\nAmount: KES ${amount.toLocaleString('en-KE')}\nMethod: ${method}\nPhone: ${phone || 'Not provided'}\nStatus: Pending`;
-          if (adminTo) {
-            try {
-              await transporter.sendMail({
-                to: adminTo,
-                subject: `[Gweno Hub] ${subject}`,
-                text: details,
-                html: `<h2>New withdrawal request</h2><pre style="font-family:Arial,sans-serif;white-space:pre-wrap;">${details.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`,
-              });
-            } catch (mailErr) { console.error('[withdrawal-email] admin notice failed:', mailErr?.message || mailErr); }
-          }
-          if (account?.email) {
-            try {
-              await transporter.sendMail({
-                to: account.email,
-                subject: 'We received your withdrawal request',
-                text: `Hello ${account.full_name || fullName},\n\nWe received your withdrawal request for KES ${amount.toLocaleString('en-KE')}. Its current status is pending.\nWithdrawal reference: ${data.id}\n\nPlease ensure the account holder name and payment details match the details on your GWENO Hub account. Read the withdrawal Terms & Conditions before proceeding: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business
-').replace(/\/$/, '')}/terms\n\nGweno Hub Team`,
-                html: `<p>Hello ${(account.full_name || fullName).toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')},</p><p>We received your withdrawal request for <strong>KES ${amount.toLocaleString('en-KE')}</strong>. Its current status is <strong>pending</strong>.</p><p>Reference: ${String(data.id).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</p><p>Please ensure your account holder name and payment details match the details on your GWENO Hub account. Please read the <a href="${(process.env.PUBLIC_BASE_URL || 'https://gweno.business
-').replace(/\/$/, '')}/terms">Withdrawal Terms &amp; Conditions</a> before proceeding.</p><p>Gweno Hub Team</p>`,
-              });
-            } catch (mailErr) { console.error('[withdrawal-email] client confirmation failed:', mailErr?.message || mailErr); }
-          }
+          await sendWithdrawalEmails(db, {
+            withdrawalId: data.id, fullName, accountName: account?.full_name, email: account?.email,
+            amount, method, phone, feeAmount: fee.amount, receipt: fee.mpesa_receipt || fee.reference || '', checkoutRequestId: feeRef,
+          });
         } catch (mailErr) { console.error('[withdrawal-email] notification setup failed:', mailErr?.message || mailErr); }
 
         return res.json({ data: normWd(data) });
@@ -1073,6 +1192,7 @@ const delivery = await sendResetEmail({
           return res.json({ success: false, eligible: false, error: 'You must have at least one task approved and credited to your balance before you can withdraw. Please apply for an available task first.' });
         }
         if (!u) return res.json({ success: false, error: 'User not found.' });
+        if (await findActiveWithdrawal(db, p.userId)) return res.json({ success: false, eligible: false, error: ACTIVE_WITHDRAWAL_MESSAGE });
         if (!isIntl && Number(u.balance || 0) < BULK_THRESHOLD_KES) {
           return res.json({ success: false, eligible: false, error: 'Balance is below the bulk-withdrawal threshold.' });
         }
@@ -1180,6 +1300,8 @@ const delivery = await sendResetEmail({
         if (!u) return res.json({ success:false, error:'Agent not found.' });
         const subs = { ...(u.task_submissions || {}) }; const a = { ...(subs._agent || {}) };
         if (!a.status) return res.json({ success:false, error:'This account has no agent record.' });
+        const previousQualifiedCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : new Set((a.qualifiedClientIds || []).map(String)).size;
+        const commissionBefore = ['pendingCommission','availableCommission','totalCommissionEarned'].map(f => Number(a[f] || 0));
         const fields = ['qualifiedCountOverride','currentWeekQualifiedOverride','pendingCommission','availableCommission','totalCommissionEarned','paidCommission'];
         for (const field of fields) {
           if (p[field] === undefined || p[field] === null || p[field] === '') continue;
@@ -1187,13 +1309,35 @@ const delivery = await sendResetEmail({
           if (!Number.isFinite(value) || value < 0 || (field.includes('Override') && !Number.isInteger(value))) return res.json({ success:false, error:`Invalid value for ${field}.` });
           a[field] = value;
         }
+        const addedClients = Math.max(0, Number(a.qualifiedCountOverride ?? previousQualifiedCount) - previousQualifiedCount);
+        const commissionAfter = ['pendingCommission','availableCommission','totalCommissionEarned'].map(f => Number(a[f] || 0));
+        let commissionCredited = (commissionAfter[0] + commissionAfter[1]) - (commissionBefore[0] + commissionBefore[1]);
+        // Credit the standard commission for added clients, unless the commission figures were edited by hand.
+        if (addedClients > 0 && commissionAfter.every((v, i) => v === commissionBefore[i])) {
+          commissionCredited = addedClients * AGENT_CLIENT_COMMISSION_KES;
+          a.pendingCommission = commissionAfter[0] + commissionCredited;
+          a.totalCommissionEarned = commissionAfter[2] + commissionCredited;
+        }
         const effectiveQualifiedCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : (a.qualifiedClientIds || []).length;
         const rewardResult = applyAgentMilestoneRewards(a, effectiveQualifiedCount);
         a.manualMetricUpdatedAt = Date.now(); a.manualMetricUpdatedBy = 'admin'; a.manualMetricNote = clean(p.note || '', 300);
         subs._agent = a;
         const { error } = await db.from('users').update({ task_submissions: subs }).eq('id', u.id);
         if (error) return res.json({ success:false, error:error.message });
-        if (rewardResult.rewardsAdded > 0) { try { const { data: owner } = await db.from('users').select('email,full_name').eq('id',u.id).maybeSingle(); if(owner?.email) await createEmailTransport('support').sendMail({ to:owner.email, subject:'Gweno Hub agent reward added to your commission balance', text:`Hello ${owner.full_name || 'Agent'},\n\nYour qualifying client count now meets one or more 10-client reward milestones. KSh ${rewardResult.rewardsAdded.toLocaleString('en-KE')} has been added to your available commission balance. Each set of 10 qualified clients earns KSh 25,000, and each milestone is credited only once.\n\nOpen your agent dashboard to review your balance and request a full-balance withdrawal: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/agent-dashboard\n\nGweno Hub Team` }); } catch(mailError) { console.error('[agent-reward-email]',mailError?.message||mailError); } }
+        try {
+          const { data: owner } = await db.from('users').select('email,full_name').eq('id',u.id).maybeSingle();
+          if (owner?.email && Number(a.qualifiedCountOverride ?? previousQualifiedCount) !== previousQualifiedCount) {
+            const newCount = Number(a.qualifiedCountOverride);
+            const joined = addedClients === 1 ? 'One of your clients has joined' : `${addedClients} of your clients have joined`;
+            const earned = commissionCredited > 0 ? ` You have earned KSh ${commissionCredited.toLocaleString('en-KE')} in commission.` : '';
+            const subject = addedClients > 0 ? (commissionCredited > 0 ? 'Gweno agent commission earned' : 'A client joined your Gweno agent team') : 'Your Gweno agent client count has been updated';
+            const message = addedClients > 0
+              ? `${joined}.${earned} Your qualified-client total is now ${newCount}.`
+              : `Your qualified-client total is now ${newCount}.`;
+            await createEmailTransport('support').sendMail({ to:owner.email, subject, text:`Hello ${owner.full_name || 'Agent'},\n\n${message}\n\nAgent dashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/agent-dashboard\n\nGweno Hub Team` });
+          }
+          if (owner?.email && rewardResult.rewardsAdded > 0) await createEmailTransport('support').sendMail({ to:owner.email, subject:'Gweno Hub agent reward added to your commission balance', text:`Hello ${owner.full_name || 'Agent'},\n\nYour qualifying client count now meets one or more 10-client reward milestones. KSh ${rewardResult.rewardsAdded.toLocaleString('en-KE')} has been added to your available commission balance. Each set of 10 qualified clients earns KSh 25,000, and each milestone is credited only once.\n\nOpen your agent dashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/agent-dashboard\n\nGweno Hub Team` });
+        } catch(mailError) { console.error('[agent-metric-email]',mailError?.message||mailError); }
         await logAction(db, { action:'agent_metrics_manually_updated', entity:'user', entityId:u.id, detail:JSON.stringify({ fields, note:a.manualMetricNote, rewardsAdded:rewardResult.rewardsAdded }) });
         return res.json({ success:true, agent:a, rewardsAdded:rewardResult.rewardsAdded });
       }
@@ -1216,7 +1360,7 @@ const delivery = await sendResetEmail({
         subs._agent = a;
         const { error } = await db.from('users').update({ task_submissions: subs }).eq('id', u.id);
         if (error) return res.json({ success: false, error: error.message });
-        try { const transport = createEmailTransport('support'); await transport.sendMail({ to: u.email, subject: p.decision === 'approve' ? 'Your Gweno Hub agent application is approved' : 'Update on your Gweno Hub agent application', text: `Hello ${u.full_name || 'Applicant'},\n\n${p.decision === 'approve' ? `Your agent application has been approved. Your agent referral link is ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/register?agent=${a.code}. Your agent dashboard is now available after signing in. You can request a bank commission withdrawal after 7 days, or earlier once you have 10 qualified clients whose withdrawals have been approved.` : `Your agent application has not been approved at this time. You remain a normal Gweno Hub client and may be invited to apply again in the future.`}\n\n${p.note ? `Admin note: ${p.note}\n\n` : ''}Gweno Hub Team` }); } catch (_) {}
+        try { const transport = createEmailTransport('support'); await transport.sendMail({ to: u.email, subject: p.decision === 'approve' ? 'Your Gweno Hub agent application is approved' : 'Update on your Gweno Hub agent application', text: `Hello ${u.full_name || 'Applicant'},\n\n${p.decision === 'approve' ? `Your agent application has been approved. Your agent referral link is ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/register?agent=${a.code}. Your agent dashboard is now available after signing in. You can request a bank commission withdrawal once you have at least 10 qualified clients whose withdrawals have been approved.` : `Your agent application has not been approved at this time. You remain a normal Gweno Hub client and may be invited to apply again in the future.`}\n\n${p.note ? `Admin note: ${p.note}\n\n` : ''}Gweno Hub Team` }); } catch (_) {}
         await logAction(db, { action: `agent_application_${p.decision === 'approve' ? 'approved' : 'declined'}`, entity: 'user', entityId: u.id, detail: String(p.note || '') });
         return res.json({ success: true, data: norm({ ...u, task_submissions: subs }) });
       }
@@ -1225,9 +1369,10 @@ const delivery = await sendResetEmail({
         const { data: u } = await db.from('users').select('*').eq('id', p.userId).maybeSingle();
         const userSubs = { ...(u?.task_submissions || {}) }; const a = { ...(userSubs._agent || {}) };
         if (!u || a.status !== 'active') return res.json({ success: false, error: 'Agent access is not active.' });
-        const commissionReadyAt = Number(a.startedAt || Date.now()) + AGENT_WITHDRAWAL_WAIT_MS;
-        const unlockByClients = (Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : (a.qualifiedClientIds || []).length) >= 10;
-        if ((Date.now() >= commissionReadyAt || unlockByClients) && Number(a.pendingCommission || 0) > 0) { a.availableCommission = Number(a.availableCommission || 0) + Number(a.pendingCommission || 0); a.pendingCommission = 0; userSubs._agent = a; await db.from('users').update({ task_submissions: userSubs }).eq('id', u.id); }
+        const effectiveQualifiedCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : new Set((a.qualifiedClientIds || []).map(String)).size;
+        // Commission becomes withdrawable when the 10-client requirement is met;
+        // elapsed time is not an eligibility condition.
+        if (effectiveQualifiedCount >= 10 && Number(a.pendingCommission || 0) > 0) { a.availableCommission = Number(a.availableCommission || 0) + Number(a.pendingCommission || 0); a.pendingCommission = 0; userSubs._agent = a; await db.from('users').update({ task_submissions: userSubs }).eq('id', u.id); }
         const { data: all } = await db.from('users').select('id,full_name,email,phone,country,referred_by,created_at,task_submissions');
         const rows = all || []; const byId = new Map(rows.map(x => [String(x.id), x]));
         const descendants = new Set(); let changed = true;
@@ -1245,15 +1390,21 @@ const delivery = await sendResetEmail({
         if (eatDay >= 5 && weekQualified < 10 && a.lastTargetReminderWeek !== weekKey) {
           try { await createEmailTransport('support').sendMail({ to:u.email, subject:'Gweno Hub agent weekly performance reminder', text:`Hello ${u.full_name || 'Agent'},\n\nYou currently have ${weekQualified} qualified client(s) for this week. Your weekly target is 10 clients whose withdrawals have been approved. Your account remains active, but your current shortfall is recorded for administrative review. Please continue recruiting and guiding clients through the process.\n\nGweno Hub Team` }); a.lastTargetReminderWeek = weekKey; userSubs._agent = a; await db.from('users').update({task_submissions:userSubs}).eq('id',u.id); } catch (e) { console.error('[agent-target-reminder]',e?.message||e); }
         }
-        return res.json({ success: true, agent: a, clients: clients.map(c => ({ id:c.id, fullName:c.full_name, email:c.email, country:c.country, createdAt:c.created_at, qualified:qualified.includes(String(c.id)), qualifiedAt:c.task_submissions?._agentQualifiedAt || null })), qualifiedCount: Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : qualified.length, weekQualified: Number.isFinite(Number(a.currentWeekQualifiedOverride)) ? Number(a.currentWeekQualifiedOverride) : weekQualified, weeklyHistory, target: 10, startDate: start, balances: { pending: Number(a.pendingCommission||0), available: Number(a.availableCommission||0), total: Number(a.totalCommissionEarned||0), paid: Number(a.paidCommission||0) }, commissionReadyAt, phone: u.phone || '', fullName: u.full_name || '', country: u.country || '' });
+        return res.json({ success: true, agent: a, clients: clients.map(c => ({ id:c.id, fullName:c.full_name, email:c.email, country:c.country, createdAt:c.created_at, qualified:qualified.includes(String(c.id)), qualifiedAt:c.task_submissions?._agentQualifiedAt || null })), qualifiedCount: effectiveQualifiedCount, weekQualified: Number.isFinite(Number(a.currentWeekQualifiedOverride)) ? Number(a.currentWeekQualifiedOverride) : weekQualified, weeklyHistory, target: 10, startDate: start, balances: { pending: Number(a.pendingCommission||0), available: Number(a.availableCommission||0), total: Number(a.totalCommissionEarned||0), paid: Number(a.paidCommission||0) }, phone: u.phone || '', fullName: u.full_name || '', country: u.country || '' });
       }
 
       case 'requestAgentCommissionWithdrawal': {
         const { data: u } = await db.from('users').select('*').eq('id', p.userId).maybeSingle();
         const subs = { ...(u?.task_submissions || {}) }, a = { ...(subs._agent || {}) };
         if (!u || a.status !== 'active') return res.json({ success: false, error: 'Active agent account required.' });
-        const qualifiedCountForGate = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : (a.qualifiedClientIds || []).length;
-        if (qualifiedCountForGate < 10) return res.json({ success:false,error:'You can withdraw after reaching 10 qualified clients.' });
+        const qualifiedCountForGate = Math.max(0, Math.floor(Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : new Set((a.qualifiedClientIds || []).map(String)).size));
+        if (qualifiedCountForGate < 10) {
+          return res.json({ success:false,error:`You need at least 10 qualified clients before you can withdraw. You currently have ${qualifiedCountForGate}.` });
+        }
+        if (qualifiedCountForGate % 10 !== 0) {
+          const nextMilestone = qualifiedCountForGate + (10 - (qualifiedCountForGate % 10));
+          return res.json({ success:false,error:`You cannot withdraw yet. Agent withdrawals are available only when your qualified-client total is exactly divisible by 10 (10, 20, 30, 40, and so on). You currently have ${qualifiedCountForGate}; you need ${nextMilestone - qualifiedCountForGate} more qualified client(s) to reach ${nextMilestone}.` });
+        }
         if (Number(a.pendingCommission || 0) > 0) { a.availableCommission = Number(a.availableCommission || 0) + Number(a.pendingCommission || 0); a.pendingCommission = 0; }
         const amount = Math.floor(Number(a.availableCommission || 0));
         if (amount <= 0) return res.json({ success:false,error:'There is no available commission balance to withdraw.' });
@@ -1266,8 +1417,7 @@ const delivery = await sendResetEmail({
           if (!bankName || !accountName || !/^\d{5,30}$/.test(accountNumber)) return res.json({ success:false,error:'Select a bank, enter the account holder’s full name, and enter a valid account number (5–30 digits).' });
         } else if (method === 'mpesa') {
           nationalId = clean(p.nationalId || '', 9).replace(/\D/g, '');
-          const rawPhone = clean(p.phone || '', 24);
-          const digits = rawPhone.replace(/\D/g, '');
+          const digits = clean(p.phone || '', 24).replace(/\D/g, '');
           if (!/^\d{8,9}$/.test(nationalId)) return res.json({ success:false,error:'Enter a valid Kenyan national ID number containing 8–9 digits.' });
           if (!/^(?:07|01)\d{8}$/.test(digits) && !/^254(?:7|1)\d{8}$/.test(digits)) return res.json({ success:false,error:'Enter a valid Safaricom number in 07…, 01…, or 254… format.' });
           phone = digits.startsWith('0') ? '254' + digits.slice(1) : digits;
@@ -1278,16 +1428,18 @@ const delivery = await sendResetEmail({
           ? { kind:'agent_commission', method:'bank', code:a.code || '', amount, bankName, accountName, accountNumber, fee:0 }
           : { kind:'agent_commission', method:'mpesa', code:a.code || '', amount, nationalId, phone, fee:0 };
         const marker = '__AGENT_COMMISSION__' + JSON.stringify(withdrawalPayload);
+        // Do not write the optional country column: older Supabase schemas may not expose it.
         const { data: wd, error } = await db.from('withdrawal_requests').insert({ user_id:u.id, full_name:method === 'bank' ? accountName : (u.full_name || 'Agent'), phone:method === 'mpesa' ? phone : '', id_number:marker, amount, status:'pending', withdrawal_method:method === 'mpesa' ? 'safaricom' : 'bank', deadline:Date.now()+2*60*60*1000, requested_at:new Date().toISOString() }).select().single();
         if (error) return res.json({ success:false,error:error.message });
         a.availableCommission = Math.max(0, Number(a.availableCommission || 0) - amount);
         a.withdrawalHistory = [...(a.withdrawalHistory || []), { id:wd.id, amount, status:'pending', requestedAt:wd.requested_at, method, bankName, accountName, accountNumber, nationalId, phone, fee:0 }];
-        subs._agent = a; await db.from('users').update({ task_submissions:subs }).eq('id',u.id);
+        subs._agent = a; const { error: balanceError } = await db.from('users').update({ task_submissions:subs }).eq('id',u.id);
+        if (balanceError) { await db.from('withdrawal_requests').delete().eq('id',wd.id); return res.json({success:false,error:balanceError.message}); }
         const baseUrl = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
-        const details = method === 'bank' ? `Method: Bank transfer\nBank: ${bankName}\nAccount holder: ${accountName}\nBank account number: ${accountNumber}` : `Method: M-Pesa (Safaricom)\nSafaricom phone number: ${phone}\nNational ID: ${nationalId}`;
-        try { const to=process.env.ADMIN_EMAIL||process.env.NOTIFY_EMAIL||'businesshub.comke@gmail.com'; await createEmailTransport('withdrawal').sendMail({to,subject:`Agent commission withdrawal request — ${u.full_name || 'Agent'}`,text:`Agent: ${u.full_name || 'Agent'}\nEmail: ${u.email}\nAmount: KES ${amount.toLocaleString('en-KE')}\n${details}\nWithdrawal ID: ${wd.id}\nAgent fee: KES 0\nType: Full agent commission balance withdrawal\n\nReview this request in the Gweno admin panel.` }); } catch(mailError) { console.error('[agent-withdrawal-admin-email]',mailError?.message||mailError); }
-        try { if(u.email) await createEmailTransport('withdrawal').sendMail({to:u.email,subject:'Gweno Hub agent withdrawal request received',text:`Hello ${u.full_name || 'Agent'},\n\nYour request to withdraw your full available agent commission balance has been received.\n\nAmount requested: KSh ${amount.toLocaleString('en-KE')}\n${details}\nAgent withdrawal fee: KSh 0\nStatus: Pending admin review\nReference: ${wd.id}\n\nNo withdrawal fee has been charged. Your request will be reviewed by the administration team. Approval does not mean the transfer has already been sent; you will receive a status update.\n\nAgent dashboard: ${baseUrl}/agent-dashboard\n\nGweno Hub Team` }); } catch(mailError) { console.error('[agent-withdrawal-email]',mailError?.message||mailError); }
-        return res.json({success:true,withdrawalId:wd.id,amount,fee:0,method});
+        const details = method === 'bank' ? `Method: Bank transfer\nBank: ${bankName}\nAccount holder: ${accountName}\nAccount number: ${accountNumber}` : `Method: M-Pesa\nSafaricom number: ${phone}\nNational ID: ${nationalId}`;
+        try { const to=process.env.ADMIN_EMAIL||process.env.NOTIFY_EMAIL||'businesshub.comke@gmail.com'; await createEmailTransport('withdrawal').sendMail({to,subject:`Agent commission withdrawal request — ${u.full_name || 'Agent'}`,text:`Agent: ${u.full_name || 'Agent'}\nEmail: ${u.email}\nAmount: KES ${amount.toLocaleString('en-KE')}\n${details}\nWithdrawal ID: ${wd.id}\nAgent fee: KES 0\nStatus: Pending admin verification\n\nReview this request in the Gweno admin panel.` }); } catch(mailError) { console.error('[agent-withdrawal-admin-email]',mailError?.message||mailError); }
+        try { if(u.email) await createEmailTransport('withdrawal').sendMail({to:u.email,subject:'Gweno Hub agent withdrawal request received',text:`Hello ${u.full_name || 'Agent'},\n\nYour agent commission withdrawal request has been received.\n\nAmount requested: KSh ${amount.toLocaleString('en-KE')}\n${details}\nWithdrawal fee: KSh 0\nStatus: Pending admin review\nReference: ${wd.id}\n\nNo fee has been charged. The administrator must verify and approve your request before sending the funds. Approval alone does not mean payment has been sent. You will receive another update when it is marked as paid.\n\nAgent dashboard: ${baseUrl}/agent-dashboard\n\nGweno Hub Team` }); } catch(mailError) { console.error('[agent-withdrawal-email]',mailError?.message||mailError); }
+        return res.json({success:true,withdrawalId:wd.id,amount,fee:0});
       }
 
       case 'listUsers': {
@@ -1305,9 +1457,16 @@ const delivery = await sendResetEmail({
           return res.status(403).json({ error: 'Unauthorized' });
         }
         const { userId, balance, premium, premiumPaidAt, activatedAt, clearActivation } = p;
+        let holdEmailUser = null;
+        let holdEmailChanged = false;
 
         const updates = {};
-        if (balance   !== undefined) updates.balance    = Number(balance);
+        let previousBalance = null;
+        if (balance !== undefined) {
+          const { data: beforeBalance } = await db.from('users').select('balance,email,full_name').eq('id', userId).maybeSingle();
+          previousBalance = Number(beforeBalance?.balance || 0);
+          updates.balance = Number(balance);
+        }
         if (premium   !== undefined) updates.premium    = Boolean(premium);
         if (premiumPaidAt !== undefined) updates.premium_paid_at = premiumPaidAt;
         if (p.fullName !== undefined && p.fullName.trim()) updates.full_name = p.fullName.trim();
@@ -1324,6 +1483,7 @@ const delivery = await sendResetEmail({
           else if (activatedAt !== undefined) subs._act = activatedAt;
 
           if (p.suspended !== undefined) {
+            holdEmailChanged = Boolean(subs._suspended) !== Boolean(p.suspended);
             subs._suspended   = Boolean(p.suspended);
             subs._suspendedAt = p.suspended ? Date.now() : null;
             subs._suspendReason = p.suspendReason ?? '';
@@ -1342,7 +1502,48 @@ const delivery = await sendResetEmail({
         const { data: updated, error: updErr } = await db.from('users')
           .update(updates).eq('id', userId).select().single();
         if (updErr) return res.json({ success: false, error: updErr.message });
-        return res.json({ success: true, user: norm(updated) });
+
+        // Notify the account holder when an admin-entered balance increase is committed.
+        // The message describes the balance change without attributing it to an administrator.
+        if (balance !== undefined && Number(updated.balance || 0) > Number(previousBalance || 0) && updated.email && updated.task_submissions?._agent) {
+          const credited = Number(updated.balance || 0) - Number(previousBalance || 0);
+          try {
+            await createEmailTransport('support').sendMail({
+              to: updated.email,
+              subject: 'Your Gweno Hub account balance has increased',
+              text: `Hello ${updated.full_name || 'Agent'},\\n\\nYour account balance has been increased successfully.\\n\\nAmount credited: KSh ${credited.toLocaleString('en-KE')}\\nUpdated balance: KSh ${Number(updated.balance || 0).toLocaleString('en-KE')}\\n\\nGweno Hub Team`
+            });
+          } catch (balanceMailError) {
+            console.error('[agent-balance-increase-email]', balanceMailError?.message || balanceMailError);
+          }
+        }
+
+        // Notify the account holder only when the hold state actually changes.
+        // Reuse the existing configured SMTP transport; no new environment keys.
+        let emailSent = false;
+        let warning = '';
+        if (p.suspended !== undefined && holdEmailChanged) {
+          const recipient = updated?.email;
+          if (recipient) {
+            const isHeld = Boolean(p.suspended);
+            const reason = String(p.suspendReason || '').trim();
+            const baseUrl = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
+            const subject = isHeld ? 'Gweno Hub agent account placed on hold' : 'Gweno Hub agent account hold released';
+            const text = isHeld
+              ? `Hello ${updated.full_name || 'Agent'},\n\nYour Gweno Hub agent account has temporarily been placed on hold.\n\nReason: ${reason || 'An account review is required.'}\n\nWhile the hold is active, earning activities are paused. Please follow the instructions above and contact support if you need clarification. Your account can still be accessed to view the available information.\n\nAgent dashboard: ${baseUrl}/agent-dashboard\nSupport: businesshub.comke@gmail.com\n\nGweno Hub Team`
+              : `Hello ${updated.full_name || 'Agent'},\n\nYour Gweno Hub agent account hold has been released. You may now resume your normal agent activities.\n\nAgent dashboard: ${baseUrl}/agent-dashboard\nSupport: businesshub.comke@gmail.com\n\nGweno Hub Team`;
+            try {
+              await createEmailTransport('withdrawal').sendMail({ to: recipient, subject, text });
+              emailSent = true;
+            } catch (mailError) {
+              warning = 'Account status was updated, but the email could not be sent. Check the existing SMTP configuration.';
+              console.error('[agent-hold-email]', mailError?.message || mailError);
+            }
+          } else {
+            warning = 'Account status was updated, but this agent has no email address.';
+          }
+        }
+        return res.json({ success: true, user: norm(updated), emailSent, ...(warning ? { warning } : {}) });
       }
 
       case 'adminListManualWithdrawals': {
@@ -1526,6 +1727,11 @@ const delivery = await sendResetEmail({
         const newlyApprovedNormalWithdrawal = p.status === 'approved'
           && previousWithdrawal?.status !== 'approved'
           && !String(previousWithdrawal?.id_number || '').startsWith('__AGENT_COMMISSION__');
+        if ((p.status === 'paid' || p.status === 'processing') && previousWithdrawal?.status !== p.status) {
+          return res.json({ success: false, error: p.status === 'paid'
+            ? 'To confirm a manual payment, use the Mark as Paid button after sending the money.'
+            : 'Automatic B2C payouts are disabled. Please handle the payment manually.' });
+        }
         const wUpdates = { updated_at: new Date().toISOString() };
         if (p.status   !== undefined) wUpdates.status    = p.status;
         if (p.amount   !== undefined) wUpdates.amount    = Number(p.amount);
@@ -1575,21 +1781,27 @@ const delivery = await sendResetEmail({
         }
         if (p.status !== undefined) {
           try {
-            const { data: owner } = await db.from('users').select('email,full_name').eq('id', wUp.user_id).maybeSingle();
+            const { data: owner } = await db.from('users').select('email,full_name,premium,premium_paid_at,task_submissions').eq('id', wUp.user_id).maybeSingle();
             if (owner?.email) {
               const transport = createEmailTransport('withdrawal');
               const statusText = String(wUp.status || p.status);
               const isNewApproval = newlyApprovedNormalWithdrawal;
+              const premiumPaidAt = Number(owner.premium_paid_at || 0);
+              const hasActivePremium = Boolean(owner.premium && premiumPaidAt && Date.now() <= premiumPaidAt + ONE_MONTH_MS);
+              const unwithdrawn = Array.isArray(owner.task_submissions?._unwithdrawnCredits) ? owner.task_submissions._unwithdrawnCredits : [];
+              const exemptEarnings = unwithdrawn.filter(x => x?.sourceType === 'general_knowledge' || String(x?.taskId || '').startsWith('gk_')).reduce((sum,x) => sum + Math.max(0,Number(x.amount || 0)),0);
+              const nonExemptEarnings = Math.max(0, Number(wUp.amount || 0) - Math.min(Number(wUp.amount || 0), exemptEarnings));
+              const needsPremium = isNewApproval && !hasActivePremium && nonExemptEarnings > 0;
               const baseUrl = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
-              const premiumText = isNewApproval
+              const premiumText = needsPremium
                 ? `\n\nYour withdrawal request has been approved by our withdrawal team. To proceed with receiving your funds, please upgrade to Gweno Hub Premium within 24 hours of your withdrawal time to avoid decline if you have not already done so. Sign in to your account and open the Premium Upgrade section: ${baseUrl}/premium\n\nPlease note that approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.`
                 : '';
-              const premiumHtml = isNewApproval
+              const premiumHtml = needsPremium
                 ? `<p>Your withdrawal request has been approved by our administration team. To proceed with receiving your funds, please upgrade to <strong>Gweno Hub Premium</strong> if you have not already done so. Sign in and open the <a href=\"${baseUrl}/premium\">Premium Upgrade section</a>.</p><p>Approval of the withdrawal request is not itself confirmation that payment has been sent. You will receive a further update when your payment status changes.</p>`
                 : '';
               await transport.sendMail({
                 to: owner.email,
-                subject: isNewApproval ? 'Withdrawal approved — Premium upgrade required to receive funds' : `Withdrawal status update: ${statusText}`,
+                subject: needsPremium ? 'Withdrawal approved — Premium upgrade required to receive funds' : `Withdrawal status update: ${statusText}`,
                 text: `Hello ${owner.full_name || wUp.full_name || 'Client'},\n\nYour withdrawal request for KES ${Number(wUp.amount || 0).toLocaleString('en-KE')} has been updated to: ${statusText}.\n\nReference: ${wUp.id}${premiumText}\n\nGweno Hub Team`,
                 html: `<p>Hello ${String(owner.full_name || wUp.full_name || 'Client').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')},</p><p>Your withdrawal request for <strong>KES ${Number(wUp.amount || 0).toLocaleString('en-KE')}</strong> has been updated to: <strong>${statusText.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</strong>.</p><p>Reference: ${String(wUp.id).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</p>${premiumHtml}<p>Gweno Hub Team</p>`,
               });
@@ -1607,6 +1819,9 @@ const delivery = await sendResetEmail({
         const { data: wd } = await db.from('withdrawal_requests').select('*').eq('id', p.requestId).maybeSingle();
         if (!wd) return res.json({ success: false, error: 'Withdrawal request not found.' });
         if (wd.status === 'paid') return res.json({ success: false, error: 'This withdrawal is already marked paid.' });
+        if (wd.status === 'declined') return res.json({ success: false, error: 'This withdrawal was declined. Change its status only after reviewing the request.' });
+        if (String(wd.id_number || '').startsWith('__AGENT_COMMISSION__') && wd.status !== 'approved') return res.json({ success:false, error:'Approve this agent withdrawal before marking it as paid.' });
+        if (wd.status === 'processing') return res.json({ success: false, error: 'This request has a legacy B2C payout marked as processing. Verify its M-Pesa result first to avoid paying twice; if no payout occurred, return it to Pending before marking it paid manually.' });
 
         const amount = Number(wd.amount || 0);
         if (wd.user_id && amount > 0) {
@@ -1619,7 +1834,18 @@ const delivery = await sendResetEmail({
               await db.from('users').update({ task_submissions: userSubs }).eq('id', wd.user_id);
             } else {
               const oldBalance = Number(u.balance || 0); const newBalance = Math.max(0, oldBalance - amount);
-              if (newBalance <= 0) userSubs._unwithdrawnCredits = [];
+              // Consume the oldest tracked earnings first so a later withdrawal
+              // cannot reuse an already-paid general-knowledge exemption.
+              let remainingToConsume = amount;
+              const credits = (Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [])
+                .map(item => ({ ...item, amount: Math.max(0, Number(item.amount || 0)) }))
+                .sort((a,b) => Number(a.creditedAt || 0) - Number(b.creditedAt || 0));
+              const remainingCredits = credits.map(item => {
+                const consumed = Math.min(item.amount, remainingToConsume);
+                remainingToConsume -= consumed;
+                return { ...item, amount: item.amount - consumed };
+              }).filter(item => item.amount > 0);
+              userSubs._unwithdrawnCredits = newBalance > 0 ? remainingCredits : [];
               await db.from('users').update({ balance: newBalance, task_submissions: userSubs }).eq('id', wd.user_id);
             }
           }
@@ -1629,38 +1855,21 @@ const delivery = await sendResetEmail({
         if (error) return res.json({ success: false, error: error.message });
         await logAction(db, { action: 'withdrawal_marked_paid', entity: 'withdrawal', entityId: p.requestId,
           detail: `KES ${amount} to ${wd.phone || ''} (manual M-Pesa) — balance deducted` });
+        try {
+          const { data: owner } = await db.from('users').select('email,full_name').eq('id', wd.user_id).maybeSingle();
+          if (owner?.email) await createEmailTransport('withdrawal').sendMail({
+            to: owner.email, subject: 'Your GWENO Hub withdrawal has been marked as paid',
+            text: `Hello ${owner.full_name || wd.full_name || 'Client'},\n\nYour ${String(wd.id_number || '').startsWith('__AGENT_COMMISSION__') ? 'agent commission ' : ''}withdrawal request for KES ${amount.toLocaleString('en-KE')} has been marked as PAID by the GWENO Hub team.\nReference: ${wd.id}\n\nIf the funds have not arrived, please contact support and provide this reference.\n\nGWENO Hub Team`,
+          });
+        } catch (mailErr) { console.error('[withdrawal-paid-email]', mailErr?.message || mailErr); }
         return res.json({ success: true, data: normWd(updated) });
       }
 
       case 'adminPayoutWithdrawal': {
-        // Admin-triggered real M-Pesa payout (B2C) for a withdrawal request.
-        // Deliberately manual (never auto) so money only leaves on approval.
+        // GWENO withdrawals are paid manually outside the app. Keep this legacy
+        // operation disabled so a UI call or stale client cannot trigger a real B2C payout.
         if (p.adminSecret !== process.env.ADMIN_SECRET) return res.status(403).json({ error: 'Unauthorized' });
-        if (!isB2CConfigured()) return res.json({ success: false, error: 'M-Pesa B2C payouts are not configured yet.' });
-        const { data: wd } = await db.from('withdrawal_requests').select('*').eq('id', p.requestId).maybeSingle();
-        if (!wd) return res.json({ success: false, error: 'Withdrawal request not found.' });
-        if (wd.status === 'paid' || wd.status === 'processing') return res.json({ success: false, error: `This withdrawal is already ${wd.status}.` });
-        const amount = Number(wd.amount || 0);
-        if (!isValidMsisdn(wd.phone)) return res.json({ success: false, error: 'This request has no valid Safaricom number to pay.' });
-        if (!(amount > 0)) return res.json({ success: false, error: 'Invalid payout amount.' });
-
-        try {
-          const { ok, data } = await b2cPayment({ phone: wd.phone, amount, remarks: 'Gweno Hub withdrawal', occasion: String(p.requestId) });
-          if (!ok) return res.json({ success: false, error: data?.errorMessage || data?.ResponseDescription || 'B2C request was rejected by M-Pesa.' });
-          await db.from('mpesa_transactions').insert({
-            conversation_id: data.ConversationID || null,
-            originator_conversation_id: data.OriginatorConversationID || null,
-            withdrawal_id: String(p.requestId),
-            user_id: wd.user_id || null,
-            purpose: 'withdrawal_payout', direction: 'b2c',
-            amount, phone: normalizePhone(wd.phone), status: 'pending',
-          });
-          await db.from('withdrawal_requests').update({ status: 'processing', updated_at: new Date().toISOString() }).eq('id', p.requestId);
-          await logAction(db, { action: 'withdrawal_payout', entity: 'withdrawal', entityId: p.requestId, detail: `KES ${amount} to ${normalizePhone(wd.phone)} (B2C queued)` });
-          return res.json({ success: true, message: data.ResponseDescription || 'Payout queued. It will be confirmed shortly.' });
-        } catch (e) {
-          return res.json({ success: false, error: e.message || 'B2C payout error.' });
-        }
+        return res.json({ success: false, error: 'Automatic M-Pesa B2C payouts are disabled. Send the payment manually, then use Mark as Paid in the Withdrawals section.' });
       }
 
       case 'adminDeleteWithdrawal': {
@@ -1868,10 +2077,17 @@ const delivery = await sendResetEmail({
           if (sub.user_id && reward > 0) {
             const { data: w } = await db.from('users').select('balance, completed_tasks').eq('id', sub.user_id).maybeSingle();
             if (w) {
-              await db.from('users').update({
+              const { data: ledgerUser } = await db.from('users').select('task_submissions').eq('id', sub.user_id).maybeSingle();
+              const ledgerSubs = { ...(ledgerUser?.task_submissions || {}) };
+              const ledgerCredits = Array.isArray(ledgerSubs._unwithdrawnCredits) ? ledgerSubs._unwithdrawnCredits : [];
+              if (!ledgerCredits.some(item => String(item.id) === String(sub.id))) ledgerCredits.push({ id: String(sub.id), amount: reward, creditedAt: Date.now(), taskId: String(sub.task_id || ''), sourceType: 'existing_task' });
+              ledgerSubs._unwithdrawnCredits = ledgerCredits;
+              const { error: rewardError } = await db.from('users').update({
                 balance:         Number(w.balance || 0) + reward,
                 completed_tasks: Number(w.completed_tasks || 0) + 1,
+                task_submissions: ledgerSubs,
               }).eq('id', sub.user_id);
+              if (rewardError) return res.json({ success: false, error: `Could not credit task earnings: ${rewardError.message}` });
             }
           }
           if (t) await db.from('tasks').update({ claimed: Number(t.claimed || 0) + 1 }).eq('id', sub.task_id);
@@ -1891,6 +2107,24 @@ const delivery = await sendResetEmail({
         } else {
           await pushNotif(db, sub.user_id, { type: 'correction', title: 'Corrections requested', body: `The creator asked for changes on "${tt}".${reason ? ` ${reason}` : ''}` });
         }
+        // Email the worker for every creator review result. Email failure must
+        // not undo the saved review or the balance credit.
+        try {
+          const { data: worker } = await db.from('users').select('email,full_name').eq('id', sub.user_id).maybeSingle();
+          if (worker?.email) {
+            const base = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
+            const subject = status === 'approved' ? 'Your task was verified and approved' : status === 'rejected' ? 'Update on your task submission' : 'Corrections required for your task';
+            const outcome = status === 'approved'
+              ? `Your submission for "${tt}" was approved and KES ${reward.toLocaleString('en-KE')} was credited to your balance.`
+              : status === 'rejected'
+                ? `Your submission for "${tt}" was rejected.${reason ? ` Reason: ${reason}` : ''}`
+                : `Your submission for "${tt}" needs corrections.${reason ? ` Reason: ${reason}` : ''} Please open the relevant task in your dashboard and submit the corrected work.`;
+            await createEmailTransport('transactional').sendMail({
+              to: worker.email, subject,
+              text: `Hello ${worker.full_name || 'Client'},\n\n${outcome}\n\nDashboard: ${base}/dashboard\n\nGWENO Hub Team`,
+            });
+          }
+        } catch (mailErr) { console.error('[creator-review-email]', mailErr?.message || mailErr); }
         await logAction(db, { action: `creator_review_${status}`, entity: 'submission', entityId: p.submissionId, detail: `by:${uid} task:${sub.task_id} worker:${sub.user_id} reward:${reward}${reason ? ` reason:${reason}` : ''}` });
         return res.json({ success: true, submission: normSub(updated) });
       }
@@ -1927,23 +2161,137 @@ const delivery = await sendResetEmail({
       }
 
       // Admin unified transactions view (merges the Daraja ledger + payment_events).
+      case 'adminVerifyTransaction': {
+        if (p.adminSecret !== process.env.ADMIN_SECRET) return res.status(403).json({ success: false, error: 'Unauthorized' });
+        const txId = String(p.transactionId || '');
+        const action = p.verifyAction === 'unverify' ? 'unverify' : 'verify';
+        const now = new Date().toISOString();
+        if (txId.startsWith('m')) {
+          const id = txId.slice(1);
+          const { data: tx, error: txError } = await db.from('mpesa_transactions').select('*').eq('id', id).maybeSingle();
+          if (txError || !tx) return res.json({ success: false, error: 'Transaction not found.' });
+          if (action === 'unverify') {
+            const { error } = await db.from('mpesa_transactions').update({ verify_status: 'unverified', updated_at: now }).eq('id', id);
+            if (error) return res.json({ success: false, error: error.message });
+            await logAction(db, { action: 'payment_unverified', entity: 'payment', entityId: id, detail: `purpose:${tx.purpose || ''} reference:${tx.checkout_request_id || ''}` });
+            return res.json({ success: true, verifyStatus: 'unverified', status: tx.status, message: 'Marked unverified. No payment effects were reversed.' });
+          }
+          if (tx.status !== 'success') {
+            const result = await completeStk({ checkoutRequestId: tx.checkout_request_id, resultCode: 0, resultDesc: 'Manually verified by admin', receipt: tx.mpesa_receipt || '' });
+            if (result?.error) return res.json({ success: false, error: result.error });
+            if (result?.failed && !result?.applied && !result?.alreadyDone) return res.json({ success: false, error: 'Could not apply the normal payment success process.' });
+          }
+          const { error: markError } = await db.from('mpesa_transactions').update({ verify_status: 'verified', result_desc: 'Manually verified by admin', updated_at: now }).eq('id', id);
+          if (markError) return res.json({ success: false, error: markError.message });
+          await logAction(db, { action: 'payment_manually_verified', entity: 'payment', entityId: id, detail: `purpose:${tx.purpose || ''} reference:${tx.checkout_request_id || ''} amount:${tx.amount || 0}` });
+          if (String(tx.purpose || '') === 'withdrawal_fee' && tx.user_id) {
+            try {
+              const { data: user } = await db.from('users').select('email,full_name').eq('id', tx.user_id).maybeSingle();
+              if (user?.email) {
+                const transporter = createEmailTransport('withdrawal');
+                const base = (process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '');
+                await transporter.sendMail({
+                  to: user.email,
+                  subject: 'Your withdrawal fee has been verified — no further payment required',
+                  text: `Hello ${user.full_name || 'Gweno client'},\n\nOur admin team has verified your withdrawal-fee payment of KES ${Number(tx.amount || 0).toLocaleString('en-KE')}. You do not need to pay this fee again.\n\nPlease sign in to your GWENO account and open ${base}/withdraw. Enter and submit your withdrawal details. The system will use your already-verified fee payment. If you already submitted details, please return to Withdraw and submit them again if the request is not showing.\n\nGweno Hub Team`,
+                });
+              }
+            } catch (mailError) { console.error('[admin-verify] withdrawal recovery email failed:', mailError?.message || mailError); }
+          }
+          return res.json({ success: true, verifyStatus: 'verified', status: 'successful', message: 'Payment verified and normal success processing invoked.' });
+        }
+        if (txId.startsWith('e')) {
+          const id = txId.slice(1);
+          const { data: event, error: eventError } = await db.from('payment_events').select('*').eq('id', id).maybeSingle();
+          if (eventError || !event) return res.json({ success: false, error: 'Transaction not found.' });
+          if (action === 'unverify') {
+            const { error } = await db.from('payment_events').update({ verify_status: 'unverified', updated_at: now }).eq('id', id);
+            if (error) return res.json({ success: false, error: error.message });
+            await logAction(db, { action: 'payment_unverified', entity: 'payment', entityId: id, detail: `type:${event.type || ''} reference:${event.reference || ''} amount:${event.amount || 0}` });
+            return res.json({ success: true, verifyStatus: 'unverified', status: event.status, message: 'Marked unverified. Previously applied account changes were not reversed.' });
+          }
+          const type = String(event.type || '').toLowerCase();
+          const amount = Number(event.amount || 0);
+          let user = null;
+          if (event.user_id) {
+            const { data, error: userError } = await db.from('users').select('*').eq('id', event.user_id).maybeSingle();
+            if (userError) return res.json({ success: false, error: userError.message });
+            user = data;
+          }
+          if (event.status === 'success' && event.verify_status === 'verified'
+              && ['premium', 'premium_membership'].includes(type) && user?.premium && user?.premium_paid_at) {
+            return res.json({ success: true, verifyStatus: 'verified', status: 'successful', message: 'This payment is already verified and Premium is active.' });
+          }
+          if (['premium', 'premium_membership'].includes(type)) {
+            if (amount !== PREMIUM_FEE) return res.json({ success: false, error: `Premium verification requires a KES ${PREMIUM_FEE} payment; this record is KES ${amount}.` });
+            if (!user) return res.json({ success: false, error: 'The account linked to this payment could not be found.' });
+            const { count, error: eligibilityError } = await db.from('withdrawal_requests').select('id', { count: 'exact', head: true }).eq('user_id', event.user_id).eq('status', 'approved');
+            if (eligibilityError || Number(count || 0) < 1) return res.json({ success: false, error: 'Premium can only be activated after an admin-approved withdrawal. The payment has not been applied; please review the account eligibility.' });
+            const { error: premiumError } = await db.from('users').update({ premium: true, premium_paid_at: Date.now() }).eq('id', event.user_id);
+            if (premiumError) return res.json({ success: false, error: premiumError.message });
+            try {
+              const emailResult = await sendSubscriptionEmail({ email: user.email, name: user.full_name, type: 'premium', wasPremium: Boolean(user.premium_paid_at) });
+              if (!emailResult?.success) console.error('[admin-verify-event] premium email not sent:', emailResult?.message || 'unknown email error');
+            } catch (mailError) { console.error('[admin-verify-event] premium email error:', mailError?.message || mailError); }
+          } else if (['registration', 'activation', 'activation_topup'].includes(type)) {
+            if (!user) return res.json({ success: false, error: 'The account linked to this payment could not be found.' });
+            if (amount <= 0 || amount > 50) return res.json({ success: false, error: 'Activation payment amount is invalid.' });
+            const subs = { ...(user.task_submissions || {}) };
+            const priorActAt = Number(subs._act || 0);
+            const alreadyActive = Boolean(priorActAt && Date.now() <= priorActAt + 30 * 24 * 60 * 60 * 1000);
+            if (!alreadyActive) {
+              subs._act = Date.now();
+              const { error: activationError } = await db.from('users').update({ activated: true, task_submissions: subs, balance: Math.max(0, Number(user.balance || 0) + amount - 50) }).eq('id', event.user_id);
+              if (activationError) return res.json({ success: false, error: activationError.message });
+              try {
+                if (user.email) await createEmailTransport('subscription').sendMail({ to: user.email, subject: 'Your Gweno Hub account is activated', text: `Hello ${user.full_name || 'Client'},
+
+Your account activation payment of KES ${amount} has been manually verified. Your account is now activated.
+
+Dashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/dashboard
+
+Gweno Hub Team` });
+              } catch (mailError) { console.error('[admin-verify-event] activation email error:', mailError?.message || mailError); }
+            }
+          } else if (type === 'withdrawal_fee') {
+            if (!user) return res.json({ success: false, error: 'The account linked to this payment could not be found.' });
+            try {
+              if (user.email) await createEmailTransport('withdrawal').sendMail({ to: user.email, subject: 'Your withdrawal fee has been verified — no further payment required', text: `Hello ${user.full_name || 'Gweno client'},
+
+Our admin team has verified your withdrawal-fee payment of KES ${amount.toLocaleString('en-KE')}. You do not need to pay this fee again. Sign in to your GWENO account and continue to Withdrawals to submit your details.
+
+Gweno Hub Team` });
+            } catch (mailError) { console.error('[admin-verify-event] withdrawal fee email error:', mailError?.message || mailError); }
+          }
+          const { error } = await db.from('payment_events').update({ verify_status: 'verified', status: 'success', updated_at: now }).eq('id', id);
+          if (error) return res.json({ success: false, error: error.message });
+          await logAction(db, { action: 'payment_manually_verified', entity: 'payment', entityId: id, detail: `type:${event.type || ''} reference:${event.reference || ''} amount:${event.amount || 0}` });
+          return res.json({ success: true, verifyStatus: 'verified', status: 'successful', message: type === 'premium' || type === 'premium_membership' ? 'Payment verified and Premium activated.' : type === 'registration' || type === 'activation' || type === 'activation_topup' ? 'Payment verified and activation applied.' : 'Transaction marked successful and verified.' });
+        }
+        return res.json({ success: false, error: 'Unsupported transaction reference.' });
+      }
+
+      // Admin unified transactions view (merges the Daraja ledger + payment_events).
       case 'adminListTransactions': {
         if (p.adminSecret !== process.env.ADMIN_SECRET) return res.status(403).json({ error: 'Unauthorized' });
-        const mapDStatus = s => ({ success: 'successful', pending: 'pending', failed: 'failed', timeout: 'failed', cancelled: 'cancelled' }[s] || s || 'pending');
+        const mapDStatus = s => ({ success: 'successful', pending: 'pending', failed: 'failed', timeout: 'pending', cancelled: 'cancelled' }[s] || s || 'pending');
         let daraja = [], events = [];
         try { const { data } = await db.from('mpesa_transactions').select('*').order('created_at', { ascending: false }).limit(500); daraja = data || []; } catch (_) {}
         try { const { data } = await db.from('payment_events').select('*').order('created_at', { ascending: false }).limit(500); events = data || []; } catch (_) {}
         const fromDaraja = daraja.map(r => ({
           id: `m${r.id}`, provider: 'daraja', type: r.purpose || '', amount: Number(r.amount || 0), currency: 'KES',
-          reference: r.mpesa_receipt || r.checkout_request_id || r.conversation_id || '', phone: r.phone || '', email: '',
+          reference: (() => { const rc = String(r.mpesa_receipt || r.receipt || '').trim(); return rc && !/^ADMIN-VERIFIED-/i.test(rc) ? rc : (r.checkout_request_id || ''); })(),
+          receiptConfirmed: Boolean(String(r.mpesa_receipt || r.receipt || '').trim() && !/^ADMIN-VERIFIED-/i.test(String(r.mpesa_receipt || r.receipt || ''))),
+          checkoutRequestId: r.checkout_request_id || '', phone: r.phone || '', email: '',
           userId: r.user_id || '', status: mapDStatus(r.status),
           verifyStatus: (String(r.result_code) === '0' || r.status === 'success') ? 'verified' : 'unverified',
+          resultDescription: r.result_desc || '', resultCode: r.result_code ?? '',
           createdAt: r.created_at,
         }));
         const fromEvents = events.map(r => ({
           id: `e${r.id}`, provider: r.provider || '', type: r.type || '', amount: Number(r.amount || 0), currency: r.currency || 'KES',
           reference: r.reference || '', phone: r.phone || '', email: r.email || '', userId: r.user_id || '',
-          status: r.status || 'pending', verifyStatus: r.verify_status || 'unverified', createdAt: r.created_at,
+          status: r.status || 'pending', verifyStatus: r.verify_status || 'unverified', resultDescription: r.result_desc || '', resultCode: r.result_code ?? '', createdAt: r.created_at,
         }));
         let all = [...fromDaraja, ...fromEvents].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
         if (p.provider) all = all.filter(t => t.provider === p.provider);
@@ -2316,32 +2664,35 @@ const delivery = await sendResetEmail({
         const reward = Number(sub.reward || 0);
         let creditUser = null;   // { email, name, newBalance, unsubscribed } when credited
         if (isNewApproval) {
-          if (sub.user_id && reward > 0) {
-            const { data: u } = await db.from('users')
-              .select('balance,completed_tasks,email,full_name,unsubscribed,task_submissions').eq('id', sub.user_id).maybeSingle();
-            if (u) {
-              const newBalance = Number(u.balance || 0) + reward;
-              const userSubs = { ...(u.task_submissions || {}) };
-              const credits = Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [];
-              const creditId = String(sub.id);
-              if (!credits.some(item => String(item.id) === creditId)) {
-                credits.push({ id: creditId, amount: reward, creditedAt: Date.now(), reminderSentAt: null });
-              }
-              userSubs._unwithdrawnCredits = credits;
-              const { error: balErr } = await db.from('users').update({
-                balance:         newBalance,
-                completed_tasks: Number(u.completed_tasks || 0) + 1,
-                task_submissions: userSubs,
-              }).eq('id', sub.user_id);
-              if (!balErr) {
+          const isGeneralKnowledge = String(sub.task_id || '').startsWith('gk_');
+          if (isGeneralKnowledge) {
+            // A database function locks the submission and user row, enforces the
+            // collective rolling 24-hour cap, and credits exactly once atomically.
+            const { data: result, error: rpcError } = await db.rpc('gweno_approve_general_knowledge_submission', { p_submission_id: Number(sub.id) });
+            if (rpcError) return res.json({ success: false, error: `Could not approve this general-knowledge task: ${rpcError.message}. Apply the GWENO general-knowledge migration first.` });
+            if (!result?.success) return res.json({ success: false, error: result?.error || 'The client has reached the limit of three general-knowledge tasks in 24 hours.' });
+            const { data: u } = await db.from('users').select('email,full_name,unsubscribed').eq('id', sub.user_id).maybeSingle();
+            creditUser = { email: u?.email, name: u?.full_name, previousBalance: Number(result.previous_balance || 0), newBalance: Number(result.new_balance || 0), unsubscribed: !!u?.unsubscribed };
+          } else {
+            if (sub.user_id && reward > 0) {
+              const { data: u } = await db.from('users')
+                .select('balance,completed_tasks,email,full_name,unsubscribed,task_submissions').eq('id', sub.user_id).maybeSingle();
+              if (u) {
+                const newBalance = Number(u.balance || 0) + reward;
+                const userSubs = { ...(u.task_submissions || {}) };
+                const credits = Array.isArray(userSubs._unwithdrawnCredits) ? userSubs._unwithdrawnCredits : [];
+                const creditId = String(sub.id);
+                if (!credits.some(item => String(item.id) === creditId)) credits.push({ id: creditId, amount: reward, creditedAt: Date.now(), reminderSentAt: null, taskId: String(sub.task_id || ''), sourceType: 'existing_task' });
+                userSubs._unwithdrawnCredits = credits;
+                const { error: balErr } = await db.from('users').update({ balance: newBalance, completed_tasks: Number(u.completed_tasks || 0) + 1, task_submissions: userSubs }).eq('id', sub.user_id);
+                if (balErr) return res.json({ success: false, error: `Could not credit task earnings: ${balErr.message}` });
                 creditUser = { email: u.email, name: u.full_name, previousBalance: Number(u.balance || 0), newBalance, unsubscribed: !!u.unsubscribed };
               }
             }
-          }
-          if (sub.task_id) {
-            const { data: t } = await db.from('tasks')
-              .select('claimed').eq('id', sub.task_id).maybeSingle();
-            if (t) await db.from('tasks').update({ claimed: Number(t.claimed || 0) + 1 }).eq('id', sub.task_id);
+            if (sub.task_id) {
+              const { data: t } = await db.from('tasks').select('claimed').eq('id', sub.task_id).maybeSingle();
+              if (t) await db.from('tasks').update({ claimed: Number(t.claimed || 0) + 1 }).eq('id', sub.task_id);
+            }
           }
         }
 
@@ -2363,15 +2714,11 @@ const delivery = await sendResetEmail({
         if (isNewApproval && creditUser && creditUser.email) {
           const amtStr = `KES ${reward.toLocaleString('en-KE')}`;
           try {
-            if (creditUser.unsubscribed) {
-              email = { attempted: false, sent: false, status: 'Skipped (unsubscribed)' };
-            } else {
-              const mail = await sendApprovalEmail({
-                userEmail: creditUser.email, userName: creditUser.name,
-                taskName: sub.task_title, amount: reward, previousBalance: creditUser.previousBalance, updatedBalance: creditUser.newBalance,
-              });
-              email = { attempted: true, sent: !!mail.success, status: mail.success ? 'Sent' : 'Failed', message: mail.message || '' };
-            }
+            const mail = await sendApprovalEmail({
+              userEmail: creditUser.email, userName: creditUser.name,
+              taskName: sub.task_title, amount: reward, previousBalance: creditUser.previousBalance, updatedBalance: creditUser.newBalance,
+            });
+            email = { attempted: true, sent: !!mail.success, status: mail.success ? 'Sent' : 'Failed', message: mail.message || '' };
           } catch (e) {
             email = { attempted: true, sent: false, status: 'Failed', message: e?.message || 'Send error' };
           }
@@ -2587,19 +2934,21 @@ const delivery = await sendResetEmail({
         const userId = clean(p.userId, 64);
         if (!nonEmpty(userId)) return res.json({ success: false, error: 'Missing user.' });
 
+        const profileFee = Math.max(0, Number(FEES.profileUpdateKes || 0));
         const feeRef = clean(p.feeRef, 120);
-        if (!nonEmpty(feeRef)) {
-          return res.json({ success: false, needsFee: true, error: 'A kes 1 profile-change fee is required.' });
-        }
-        const { data: fee } = await db.from('mpesa_transactions')
-          .select('*').eq('checkout_request_id', feeRef).maybeSingle();
-        const feeOk = fee && fee.status === 'success' && fee.purpose === 'profile_change'
-          && String(fee.user_id) === String(userId) && !fee.withdrawal_id;
-        if (!feeOk) {
-          const reason = !fee ? 'not-found' : fee.status !== 'success' ? 'not-paid'
-            : fee.withdrawal_id ? 'already-used' : String(fee.user_id) !== String(userId) ? 'wrong-user' : 'invalid';
-          await logAction(db, { action: 'profile_fee_verify_failed', entity: 'user', entityId: userId, detail: `fee:${feeRef} reason:${reason}` });
-          return res.json({ success: false, needsFee: true, error: 'Your kes 480 payment could not be verified. Please pay the fee and try again.' });
+        let fee = null;
+        if (profileFee > 0) {
+          if (!nonEmpty(feeRef)) return res.json({ success: false, needsFee: true, error: `A KES ${profileFee} profile-update fee is required.` });
+          const result = await db.from('mpesa_transactions').select('*').eq('checkout_request_id', feeRef).maybeSingle();
+          fee = result.data;
+          const feeOk = fee && fee.status === 'success' && fee.purpose === 'profile_change'
+            && Math.round(Number(fee.amount)) === profileFee && String(fee.user_id) === String(userId) && !fee.withdrawal_id;
+          if (!feeOk) {
+            const reason = !fee ? 'not-found' : fee.status !== 'success' ? 'not-paid'
+              : fee.withdrawal_id ? 'already-used' : String(fee.user_id) !== String(userId) ? 'wrong-user' : 'invalid';
+            await logAction(db, { action: 'profile_fee_verify_failed', entity: 'user', entityId: userId, detail: `fee:${feeRef} reason:${reason}` });
+            return res.json({ success: false, needsFee: true, error: `Your KES ${profileFee} payment could not be verified.` });
+          }
         }
 
         const updates = {};
@@ -2627,9 +2976,9 @@ const delivery = await sendResetEmail({
         const { data: updated, error } = await db.from('users')
           .update(updates).eq('id', userId).select().single();
         if (error) return res.json({ success: false, error: error.message });
-        // Consume the fee (link it → single-use), then log.
-        await db.from('mpesa_transactions').update({ withdrawal_id: `profile:${Date.now()}` }).eq('id', fee.id);
-        await logAction(db, { action: 'profile_changed', entity: 'user', entityId: userId, detail: `${Object.keys(updates).join(',')} fee:${feeRef}` });
+        // Consume a paid fee only when the central profile-update fee is enabled.
+        if (fee) await db.from('mpesa_transactions').update({ withdrawal_id: `profile:${Date.now()}` }).eq('id', fee.id);
+        await logAction(db, { action: 'profile_changed', entity: 'user', entityId: userId, detail: `${Object.keys(updates).join(',')} fee:${profileFee}` });
         try {
           const notifyEmail = updated?.email;
           if (notifyEmail) await createEmailTransport('support').sendMail({ to: notifyEmail, subject: 'Your Gweno Hub profile was updated', text: `Hello ${updated.full_name || 'Client'},\n\nYour profile was updated successfully. Fields changed: ${Object.keys(updates).join(', ')}. If you did not make this change, contact Gweno Hub support immediately.\n\nGweno Hub Team` });
