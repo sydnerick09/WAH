@@ -26,6 +26,7 @@ const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
 const PREMIUM_FEE = Number(FEES.premiumSubscriptionKes || 0);
 const AGENT_REWARD_MILESTONE = 10;
 const AGENT_REWARD_KES = 25000;
+const AGENT_CLIENT_COMMISSION_KES = 434;
 
 async function awardClientReferral(db, referredUser) {
   const referrerId = referredUser?.referred_by;
@@ -1300,12 +1301,22 @@ export default async function handler(req, res) {
         const subs = { ...(u.task_submissions || {}) }; const a = { ...(subs._agent || {}) };
         if (!a.status) return res.json({ success:false, error:'This account has no agent record.' });
         const previousQualifiedCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : new Set((a.qualifiedClientIds || []).map(String)).size;
+        const commissionBefore = ['pendingCommission','availableCommission','totalCommissionEarned'].map(f => Number(a[f] || 0));
         const fields = ['qualifiedCountOverride','currentWeekQualifiedOverride','pendingCommission','availableCommission','totalCommissionEarned','paidCommission'];
         for (const field of fields) {
           if (p[field] === undefined || p[field] === null || p[field] === '') continue;
           const value = Number(p[field]);
           if (!Number.isFinite(value) || value < 0 || (field.includes('Override') && !Number.isInteger(value))) return res.json({ success:false, error:`Invalid value for ${field}.` });
           a[field] = value;
+        }
+        const addedClients = Math.max(0, Number(a.qualifiedCountOverride ?? previousQualifiedCount) - previousQualifiedCount);
+        const commissionAfter = ['pendingCommission','availableCommission','totalCommissionEarned'].map(f => Number(a[f] || 0));
+        let commissionCredited = (commissionAfter[0] + commissionAfter[1]) - (commissionBefore[0] + commissionBefore[1]);
+        // Credit the standard commission for added clients, unless the commission figures were edited by hand.
+        if (addedClients > 0 && commissionAfter.every((v, i) => v === commissionBefore[i])) {
+          commissionCredited = addedClients * AGENT_CLIENT_COMMISSION_KES;
+          a.pendingCommission = commissionAfter[0] + commissionCredited;
+          a.totalCommissionEarned = commissionAfter[2] + commissionCredited;
         }
         const effectiveQualifiedCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : (a.qualifiedClientIds || []).length;
         const rewardResult = applyAgentMilestoneRewards(a, effectiveQualifiedCount);
@@ -1316,8 +1327,14 @@ export default async function handler(req, res) {
         try {
           const { data: owner } = await db.from('users').select('email,full_name').eq('id',u.id).maybeSingle();
           if (owner?.email && Number(a.qualifiedCountOverride ?? previousQualifiedCount) !== previousQualifiedCount) {
-            const newCount = Number.isFinite(Number(a.qualifiedCountOverride)) ? Number(a.qualifiedCountOverride) : new Set((a.qualifiedClientIds || []).map(String)).size;
-            await createEmailTransport('support').sendMail({ to:owner.email, subject:'Your GWENO agent qualification count has been updated', text:`Hello ${owner.full_name || 'Agent'},\n\nThe administration team has updated your official qualified-client count from ${previousQualifiedCount} to ${newCount}. Your agent dashboard will now display ${newCount} qualified client(s), and the updated figure will be used for withdrawal eligibility and milestone calculations.\n\nThis is an administrative adjustment to your qualification total; your actual recruited-client records remain listed individually in your dashboard.\n\nGweno Hub Team` });
+            const newCount = Number(a.qualifiedCountOverride);
+            const joined = addedClients === 1 ? 'One of your clients has joined' : `${addedClients} of your clients have joined`;
+            const earned = commissionCredited > 0 ? ` You have earned KSh ${commissionCredited.toLocaleString('en-KE')} in commission.` : '';
+            const subject = addedClients > 0 ? (commissionCredited > 0 ? 'Gweno agent commission earned' : 'A client joined your Gweno agent team') : 'Your Gweno agent client count has been updated';
+            const message = addedClients > 0
+              ? `${joined}.${earned} Your qualified-client total is now ${newCount}.`
+              : `Your qualified-client total is now ${newCount}.`;
+            await createEmailTransport('support').sendMail({ to:owner.email, subject, text:`Hello ${owner.full_name || 'Agent'},\n\n${message}\n\nAgent dashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/agent-dashboard\n\nGweno Hub Team` });
           }
           if (owner?.email && rewardResult.rewardsAdded > 0) await createEmailTransport('support').sendMail({ to:owner.email, subject:'Gweno Hub agent reward added to your commission balance', text:`Hello ${owner.full_name || 'Agent'},\n\nYour qualifying client count now meets one or more 10-client reward milestones. KSh ${rewardResult.rewardsAdded.toLocaleString('en-KE')} has been added to your available commission balance. Each set of 10 qualified clients earns KSh 25,000, and each milestone is credited only once.\n\nOpen your agent dashboard: ${(process.env.PUBLIC_BASE_URL || 'https://gweno.business').replace(/\/$/, '')}/agent-dashboard\n\nGweno Hub Team` });
         } catch(mailError) { console.error('[agent-metric-email]',mailError?.message||mailError); }
@@ -2881,7 +2898,7 @@ Gweno Hub Team` });
 
       case 'updateAvatar': {
         const userId = clean(p.userId, 64);
-        t avatar = String(p.avatar ?? '');
+        const avatar = String(p.avatar ?? '');
         if (!nonEmpty(userId)) return res.json({ success: false, error: 'Missing user.' });
         // Accept only image data URLs, and cap the stored size (~3MB of base64).
         if (avatar && !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(avatar)) {
