@@ -591,7 +591,7 @@ function ReferralModal({ user, onClose }) {
 }
 
 // ─── Hamburger Menu ───────────────────────────────────────────────────────────
-function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onInvestment, onMpesaWithdraw, onSafaricomWithdraw, onOtherWithdraw, onReferral, onTraining, onWithdrawalReviews, onLogout }) {
+function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onInvestment, onMpesaWithdraw, onSafaricomWithdraw, onOtherWithdraw, onReferral, onTraining, onLogout }) {
   const items = [
     { icon: 'home',       label: 'Dashboard',                    action: () => { onClose(); } },
     { icon: 'user',       label: 'My Profile',                   action: () => { onClose(); onProfile(); } },
@@ -602,7 +602,6 @@ function HamburgerMenu({ user, onClose, onProfile, onUpgrade, onLeaderboard, onI
     { icon: 'smartphone', label: 'Withdraw with M-Pesa', mpesa: true, action: () => { onClose(); onMpesaWithdraw(); } },
     { icon: 'phone',      label: 'Airtel Withdrawal', safaricom: true, action: () => { onClose(); onSafaricomWithdraw(); } },
     { icon: 'globe',      label: 'Withdraw from Other Countries', action: () => { onClose(); onOtherWithdraw(); } },
-    { icon: 'star',       label: 'Withdrawal Reviews & Testimonies', action: () => { onClose(); onWithdrawalReviews(); } },
     { icon: 'graduation', label: 'Apply for Training',           action: () => { onClose(); onTraining(); } },
     { icon: 'link',       label: 'My Referral Link',             action: () => { onClose(); onReferral(); } },
   ];
@@ -1213,7 +1212,6 @@ export default function Dashboard() {
           onOtherWithdraw={() => router.push('/withdraw?method=international')}
           onReferral={() => setShowReferral(true)}
           onTraining={() => setShowTraining(true)}
-          onWithdrawalReviews={() => router.push('/withdrawal-reviews')}
           onLogout={handleLogout}
         />
       )}
