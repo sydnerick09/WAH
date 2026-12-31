@@ -357,10 +357,10 @@ export default function PrivacyPage() {
         </ul>
         <p>Some requests may be subject to identity verification, legal limitations, security requirements, contractual obligations, or legitimate reasons for retaining particular information.</p>
 
-        <h2>19. Kenya Data Protection Requirements</h2>
-        <p>Where applicable to GWENO Hub&apos;s processing activities, personal information is handled with regard to Kenya&apos;s applicable data-protection framework, including the <strong>Data Protection Act, 2019</strong> and applicable regulations, guidance, and lawful requirements.</p>
-        <p>GWENO Hub seeks to apply reasonable measures relating to the lawful collection, use, protection, retention, and handling of personal information.</p>
-        <p>Where applicable, users may exercise rights available to them under Kenya&apos;s data-protection framework through the official GWENO Hub support channels.</p>
+        <h2>19. Data Protection Requirements</h2>
+        <p>Where applicable to GWENO Hub&apos;s processing activities, personal information is handled with regard to the data-protection and privacy laws that apply to the user and to the platform&apos;s operations. This may include, depending on the user&apos;s location and the nature of the processing, frameworks such as applicable national data-protection acts, the EU/UK GDPR principles where they apply, and other equivalent privacy laws.</p>
+        <p>GWENO Hub seeks to apply reasonable measures relating to the lawful collection, use, protection, retention, and handling of personal information for users in any country.</p>
+        <p>Where applicable, users may exercise rights available to them under the data-protection framework of their country of residence through the official GWENO Hub support channels.</p>
 
         <h2>20. International Users and Cross-Border Processing</h2>
         <p>GWENO Hub may be accessed by users in different countries. Information associated with an account may therefore be processed through systems, providers, or infrastructure located in a country other than the country where the user resides.</p>

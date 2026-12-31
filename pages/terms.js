@@ -1090,68 +1090,32 @@ Since we do not meet clients in person for individual verification, it is import
   legally required or otherwise lawfully permitted to retain.
 </p>
 
-<h2>31. Applicable Kenyan Law and International Requirements</h2>
+<h2>31. Applicable Law and International Requirements</h2>
 
 <p>
   GWENO Hub seeks to operate in accordance with the laws applicable to its
-  operations and users. Where applicable, these Terms are interpreted
-  consistently with the laws of Kenya, including relevant requirements
-  relating to contracts, consumer protection, personal data, electronic
-  transactions, intellectual property, payments, fraud, and computer
-  security.
+  operations and to its users in any country. These Terms are intended to be
+  interpreted consistently with generally applicable principles of contract,
+  consumer protection, personal data protection, electronic transactions,
+  intellectual property, payments, fraud prevention, and computer security,
+  as those principles apply under the laws relevant to the user and to the
+  platform&apos;s operations.
 </p>
 
 <p>
-  Relevant Kenyan legislation may include, as applicable:
-</p>
-
-<ul>
-  <li>
-    <strong>Constitution of Kenya, 2010</strong>, including applicable
-    protections relating to privacy and fundamental rights.
-  </li>
-
-  <li>
-    <strong>Data Protection Act, 2019</strong>, together with applicable
-    regulations and guidance concerning personal data.
-  </li>
-
-  <li>
-    <strong>Computer Misuse and Cybercrimes Act, 2018</strong>, as applicable
-    to unauthorized access, interference, cybercrime, and computer-related
-    misconduct.
-  </li>
-
-  <li>
-    <strong>Consumer Protection Act, 2012</strong>, where applicable to
-    consumer transactions and protections.
-  </li>
-
-  <li>
-    <strong>Law of Contract Act (Cap. 23)</strong>, where applicable to
-    contractual matters.
-  </li>
-
-  <li>
-    Other applicable Kenyan legislation, regulations, regulatory
-    requirements, and lawful governmental directions relevant to the
-    services provided by GWENO Hub.
-  </li>
-</ul>
-
-<p>
-  GWENO Hub also seeks to respect applicable international legal requirements
-  and generally recognized international principles relating to privacy,
-  cybersecurity, intellectual property, consumer protection, sanctions,
-  lawful online conduct, and cross-border digital services where those
-  requirements or principles apply to the platform or a particular
-  transaction.
+  GWENO Hub respects applicable international legal requirements and
+  generally recognized principles relating to privacy, cybersecurity,
+  intellectual property, consumer protection, sanctions, lawful online
+  conduct, and cross-border digital services where those requirements or
+  principles apply to the platform or a particular transaction.
 </p>
 
 <p>
-  Nothing in these Terms is intended to apply Australian legislation or
-  Australian governing-law requirements to GWENO Hub merely because similar
-  provisions may appear in another platform's terms.
+  Nothing in these Terms is intended to limit any mandatory rights or
+  protections that cannot lawfully be excluded under the laws of the
+  user&apos;s country of residence. Where a conflict arises between these
+  Terms and non-waivable local mandatory law, the mandatory local provisions
+  will prevail to the extent required.
 </p>
 
 <h2>32. Changes to Services</h2>

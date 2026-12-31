@@ -288,7 +288,7 @@ export default function ConductPage() {
           <li>Exploiting technical vulnerabilities without authorization.</li>
           <li>Intercepting communications or attempting unauthorized access to data.</li>
         </ul>
-        <p>Conduct that may constitute an offence under applicable Kenyan computer misuse, cybersecurity, fraud, or other laws may be referred to the appropriate authorities where required or reasonably appropriate.</p>
+        <p>Conduct that may constitute an offence under applicable computer misuse, cybersecurity, fraud, or other laws in any relevant jurisdiction may be referred to the appropriate authorities where required or reasonably appropriate.</p>
 
         <h2>10. Customer Care and Staff Conduct</h2>
         <p>GWENO Hub expects users to communicate respectfully with customer care representatives and other personnel.</p>
@@ -363,8 +363,8 @@ export default function ConductPage() {
 
         <h2>20. Compliance With Applicable Laws</h2>
         <p>Users must comply with the laws and regulations applicable to their use of GWENO Hub.</p>
-        <p>For users in Kenya, this may include applicable provisions of Kenyan laws concerning computer misuse and cybersecurity, data protection, fraud, electronic transactions, consumer protection, intellectual property, and other relevant areas of law, as amended from time to time.</p>
-        <p>GWENO Hub may also take reasonable account of applicable international legal requirements and generally recognized principles relating to online safety, fraud prevention, cybersecurity, privacy, and lawful digital activity.</p>
+        <p>This may include applicable provisions of the laws of the user&apos;s country of residence concerning computer misuse and cybersecurity, data protection, fraud, electronic transactions, consumer protection, intellectual property, and other relevant areas of law, as amended from time to time.</p>
+        <p>GWENO Hub may also take reasonable account of applicable international legal requirements and generally recognized principles relating to online safety, fraud prevention, cybersecurity, privacy, and lawful digital activity for users worldwide.</p>
         <p>Nothing in this Policy is intended to remove or restrict any right or protection that cannot lawfully be excluded under applicable law.</p>
 
         <h2>21. Cooperation With Lawful Investigations</h2>

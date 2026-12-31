@@ -1411,17 +1411,7 @@ function TasksTab({ secret }) {
   function getEdit(id, f, fb) { const e = edits[id]; return e && f in e ? e[f] : fb; }
   function flash(id, m) { setMsg(p => ({ ...p, [id]: m })); setTimeout(() => setMsg(p => { const n = { ...p }; delete n[id]; return n; }), 3000); }
 
-  async function createTask() {
-    if (!nt.title.trim()) { flash('_new', { type: 'err', text: 'Title is required.' }); return; }
-    setCreating(true);
-    const res = await dbProxy('adminCreateTask', {
-      adminSecret: secret, title: nt.title, category: nt.category,
-      payment: Number(nt.payment) || 0, slots: Number(nt.slots) || 0, description: nt.description,
-    });
-    setCreating(false);
-    if (res.success) { setNt({ title: '', category: 'Writing', payment: '', slots: '', description: '' }); await load(); flash('_new', { type: 'ok', text: 'Task created!' }); }
-    else flash('_new', { type: 'err', text: res.error || 'Failed.' });
-  }
+  // Manual task creation removed per product requirements.
 
   async function saveTask(t) {
     setSaving(p => ({ ...p, [t.id]: true }));
@@ -1471,40 +1461,8 @@ function TasksTab({ secret }) {
         </button>
       </div>
 
-      {/* Create form */}
-      <div style={{ background: '#fff', borderRadius: 12, boxShadow: '0 2px 8px rgba(0,0,0,0.06)', padding: 24, marginBottom: 20, maxWidth: 820 }}>
-        <div style={{ fontFamily: 'Poppins, sans-serif', fontWeight: 700, fontSize: 17, color: '#111827', marginBottom: 14 }}>➕ Create Task</div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <div style={{ gridColumn: '1 / -1' }}>
-            <label style={styles.fieldLabel}>Title</label>
-            <input style={{ ...styles.input, margin: 0 }} value={nt.title} onChange={e => setNt({ ...nt, title: e.target.value })} placeholder="e.g. Write 5 product descriptions" />
-          </div>
-          <div>
-            <label style={styles.fieldLabel}>Category</label>
-            <select style={{ ...styles.input, margin: 0 }} value={nt.category} onChange={e => setNt({ ...nt, category: e.target.value })}>
-              {TASK_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </div>
-          <div style={{ display: 'flex', gap: 12 }}>
-            <div style={{ flex: 1 }}>
-              <label style={styles.fieldLabel}>Reward (KES)</label>
-              <input type="number" min="0" style={{ ...styles.input, margin: 0 }} value={nt.payment} onChange={e => setNt({ ...nt, payment: e.target.value })} placeholder="1500" />
-            </div>
-            <div style={{ flex: 1 }}>
-              <label style={styles.fieldLabel}>Limit (0 = ∞)</label>
-              <input type="number" min="0" style={{ ...styles.input, margin: 0 }} value={nt.slots} onChange={e => setNt({ ...nt, slots: e.target.value })} placeholder="0" />
-            </div>
-          </div>
-          <div style={{ gridColumn: '1 / -1' }}>
-            <label style={styles.fieldLabel}>Description</label>
-            <textarea style={{ ...styles.input, margin: 0, minHeight: 90, resize: 'vertical' }} value={nt.description} onChange={e => setNt({ ...nt, description: e.target.value })} placeholder="What should the worker do?" />
-          </div>
-        </div>
-        <button style={{ ...styles.btn, marginTop: 14, maxWidth: 220 }} disabled={creating} onClick={createTask}>
-          {creating ? 'Creating…' : '➕ Create Task'}
-        </button>
-        {nm && <span style={{ marginLeft: 12, fontSize: 13, fontWeight: 600, color: nm.type === 'ok' ? '#1f2937' : '#1f2937' }}>{nm.text}</span>}
-      </div>
+      {/* Manual Create Task form removed. */}
+      {nm && <div style={{ marginBottom: 12, fontSize: 13, fontWeight: 600 }}>{nm.text}</div>}
 
       {err && (
         <div style={{ background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 10, padding: '12px 16px', marginBottom: 16, color: '#1f2937', fontSize: 13, maxWidth: 820 }}>

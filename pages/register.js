@@ -6,12 +6,13 @@ import { useRouter } from 'next/router';
 import { registerUser, setCurrentUser } from '../lib/auth';
 import { isEmail, isPhone } from '../lib/validate';
 import Icon from '../components/Icon';
+import { getInstitutionsForCountry } from '../lib/data/institutions';
 
 const COUNTRIES = [
   'Kenya', 'Uganda', 'Tanzania', 'Rwanda', 'Ethiopia', 'Nigeria', 'Ghana',
   'South Africa', 'Zambia', 'Zimbabwe', 'Egypt', 'Morocco', 'Senegal',
   'Ivory Coast', 'Cameroon', 'Mozambique', 'Angola', 'Madagascar', 'Jamaica',
-  'United States', 'United Kingdom', 'Canada', 'Australia', 'Germany',
+  'Venezuela', 'United States', 'United Kingdom', 'Canada', 'Australia', 'Germany',
   'France', 'Netherlands', 'UAE', 'India', 'China', 'Japan',
 ];
 
@@ -26,6 +27,8 @@ export default function Register() {
     email: '',
     phone: '',
     country: '',
+    universityCollege: '',
+    institutionOther: '',
     password: '',
     confirmPassword: '',
     agreedToTerms: false,
@@ -37,6 +40,7 @@ export default function Register() {
   const [agentCode, setAgentCode] = useState(null);
   const [fromReferralLink, setFromReferralLink] = useState(false);  // true only when opened via ?ref=
   const [cv, setCv] = useState(null);
+  const institutions = getInstitutionsForCountry(form.country);
 
   function onPickCv(e) {
     const f = e.target.files?.[0];
@@ -68,10 +72,18 @@ export default function Register() {
   function handleChange(e) {
     const { name, value, type, checked } = e.target;
 
-    setForm(prev => ({
-      ...prev,
-      [name]: type === 'checkbox' ? checked : value,
-    }));
+    setForm(prev => {
+      const next = {
+        ...prev,
+        [name]: type === 'checkbox' ? checked : value,
+      };
+      // Reset institution when country changes
+      if (name === 'country') {
+        next.universityCollege = '';
+        next.institutionOther = '';
+      }
+      return next;
+    });
   }
 
   function validate() {
@@ -96,11 +108,16 @@ export default function Register() {
     setLoading(true);
 
     const email = form.email.trim().toLowerCase();
+    const uni = form.universityCollege === 'Other / Not listed'
+      ? (form.institutionOther || '').trim()
+      : (form.universityCollege || '').trim();
+
     const result = await registerUser({
       fullName:     form.fullName.trim(),
       email,
       phone:        form.phone.trim(),
       country:      form.country,
+      universityCollege: uni || null, // optional
       password:     form.password,
       activated:    false,
       premium:      false,
@@ -252,6 +269,38 @@ export default function Register() {
               </select>
             </div>
 
+          </div>
+
+          {/* Optional University/College — options depend on selected country */}
+          <div className="form-group">
+            <label className="form-label">
+              University / College <span style={{ fontWeight: 400, color: '#9CA3AF' }}>(optional)</span>
+            </label>
+            <select
+              name="universityCollege"
+              className="form-select"
+              value={form.universityCollege}
+              onChange={handleChange}
+              disabled={!form.country}
+            >
+              <option value="">
+                {form.country ? 'Select or leave blank' : 'Select a country first'}
+              </option>
+              {institutions.map(inst => (
+                <option key={inst} value={inst}>{inst}</option>
+              ))}
+            </select>
+            {form.universityCollege === 'Other / Not listed' && (
+              <input
+                name="institutionOther"
+                type="text"
+                className="form-input"
+                style={{ marginTop: 8 }}
+                placeholder="Type your university or college"
+                value={form.institutionOther}
+                onChange={handleChange}
+              />
+            )}
           </div>
 
           <div className="form-group">

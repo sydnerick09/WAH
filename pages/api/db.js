@@ -525,10 +525,12 @@ export default async function handler(req, res) {
         const email    = clean(p.email, 120).toLowerCase();
         const phone    = clean(p.phone, 20);
         const country  = clean(p.country, 60);
+        const universityCollege = clean(p.universityCollege || '', 120);
         const password = String(p.password ?? '');
         if (!nonEmpty(fullName)) return res.json({ success: false, message: 'Full name is required.' });
         if (!isEmail(email))     return res.json({ success: false, message: 'A valid email address is required.' });
         if (!isPhone(phone))     return res.json({ success: false, message: 'A valid phone number is required.' });
+        if (!nonEmpty(country))  return res.json({ success: false, message: 'Please select a country.' });
         if (password.length < 8) return res.json({ success: false, message: 'Password must be at least 8 characters.' });
 
         // One account per email (case-insensitive)
@@ -537,11 +539,15 @@ export default async function handler(req, res) {
         if (existing && existing.length) return res.json({ success: false, message: 'Email already registered.' });
 
         const id = Date.now().toString();
+        // Store optional University/College in task_submissions._profile (no schema migration).
+        const initialSubs = universityCollege
+          ? { _profile: { universityCollege } }
+          : {};
         const { data, error } = await db.from('users').insert({
           id, full_name: fullName, email, phone, country, password: hashPassword(password),
           activated, premium, premium_paid_at: premiumPaidAt,
           balance, referral_count: referralCount, referred_by: referredBy,
-          completed_tasks: 0, active_bids: 0, task_submissions: {},
+          completed_tasks: 0, active_bids: 0, task_submissions: initialSubs,
         }).select().single();
 
         if (error) return res.json({ success: false, message: error.message });
@@ -838,6 +844,21 @@ export default async function handler(req, res) {
             success: false,
             alreadySubmitted: true,
             message: `Already submitted on ${new Date(subs[key].submittedAt).toLocaleDateString('en-KE', { dateStyle: 'medium' })}.`,
+          });
+        }
+
+        // Enforce max 3 completed tasks per rolling 24 hours (server-side).
+        const sinceMs = Date.now() - 24 * 60 * 60 * 1000;
+        let recentCount = 0;
+        for (const [k, v] of Object.entries(subs)) {
+          if (k.startsWith('_')) continue;
+          const ts = v && v.submittedAt ? new Date(v.submittedAt).getTime() : 0;
+          if (ts >= sinceMs) recentCount += 1;
+        }
+        if (recentCount >= 3) {
+          return res.json({
+            success: false,
+            message: 'You have reached the limit of 3 tasks in a 24-hour period. Please try again after the restriction period elapses.',
           });
         }
 

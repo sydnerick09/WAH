@@ -67,6 +67,24 @@ export default async function handler(req, res) {
       if (holdUser?.task_submissions?._suspended) {
         return res.status(403).json({ success: false, message: "Your account is on hold. You can still view your balance and request a withdrawal, but earning activities are paused until the hold is released." });
       }
+
+      // ── Daily task limit: max 3 completed submissions per rolling 24 hours ──
+      // Server-side only so it cannot be bypassed by refresh / re-login.
+      // Submissions are stored in users.task_submissions as a map of taskId → { submittedAt }.
+      const sinceMs = Date.now() - 24 * 60 * 60 * 1000;
+      const subsMap = holdUser?.task_submissions || {};
+      let recentCount = 0;
+      for (const [k, v] of Object.entries(subsMap)) {
+        if (k.startsWith("_")) continue; // skip meta keys (_agent, _suspended, etc.)
+        const ts = v && v.submittedAt ? new Date(v.submittedAt).getTime() : 0;
+        if (ts >= sinceMs) recentCount += 1;
+      }
+      if (recentCount >= 3) {
+        return res.status(429).json({
+          success: false,
+          message: "You have reached the limit of 3 tasks in a 24-hour period. Please try again after the restriction period elapses.",
+        });
+      }
     } catch (_) { /* continue only if the hold status cannot be checked */ }
   }
 
